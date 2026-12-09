@@ -96,6 +96,10 @@ CREATE INDEX IF NOT EXISTS idx_customers_vpn_id ON customers(vpn_id);
 CREATE INDEX IF NOT EXISTS idx_customers_status ON customers(status);
 CREATE INDEX IF NOT EXISTS idx_customers_location ON customers USING GIST(location);
 CREATE INDEX IF NOT EXISTS idx_customers_code ON customers(customer_code);
+-- Index untuk sort di ListCustomers dan AVG latency di dashboard
+CREATE INDEX IF NOT EXISTS idx_customers_latency ON customers(latency_ms) WHERE latency_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_customers_last_check ON customers(last_check DESC) WHERE last_check IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_customers_status_latency ON customers(status, latency_ms) WHERE latency_ms IS NOT NULL;
 
 -- Upgrade existing installations: add icon column if missing
 ALTER TABLE customers ADD COLUMN IF NOT EXISTS icon VARCHAR(30) NOT NULL DEFAULT 'dot';

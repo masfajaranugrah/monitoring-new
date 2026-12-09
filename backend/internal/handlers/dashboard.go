@@ -23,18 +23,19 @@ func GetDashboardStats(c *gin.Context) {
 	var activeVPNs, totalVPNs int
 	var avgLatency sql.NullInt64
 
+	// AVG latency dibaca dari kolom customers.latency_ms yang selalu diperbarui
+	// oleh monitor (bukan dari ping_results), sehingga query ini O(customers)
+	// bukan O(ping_results) yang bisa ratusan juta baris pada 10k pelanggan.
 	err := database.Pool.QueryRow(ctx, `
 		SELECT
-		  (SELECT COUNT(*) FROM customers),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'ONLINE'),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'OFFLINE'),
-		  (SELECT COUNT(*) FROM customers WHERE status = 'WARNING'),
+		  COUNT(*),
+		  COUNT(*) FILTER (WHERE status = 'ONLINE'),
+		  COUNT(*) FILTER (WHERE status = 'OFFLINE'),
+		  COUNT(*) FILTER (WHERE status = 'WARNING'),
 		  (SELECT COUNT(*) FROM vpn_connections WHERE status IN ('CONNECTED','DISCONNECTED') AND is_active = true),
 		  (SELECT COUNT(*) FROM vpn_connections),
-		  (SELECT ROUND(AVG(latency_ms)) FROM
-		     (SELECT DISTINCT ON (customer_id) latency_ms FROM ping_results
-		      WHERE status = 'ONLINE' ORDER BY customer_id, pinged_at DESC) t
-		   WHERE latency_ms IS NOT NULL)`).
+		  ROUND(AVG(latency_ms) FILTER (WHERE status = 'ONLINE' AND latency_ms IS NOT NULL))
+		FROM customers`).
 		Scan(&stats.total, &stats.online, &stats.offlinelist, &stats.warning,
 			&activeVPNs, &totalVPNs, &avgLatency)
 	if err != nil {
@@ -67,6 +68,14 @@ func MapCustomers(c *gin.Context) {
 	status := c.Query("status")
 	vpnID := c.Query("vpn_id")
 
+	// Batasi jumlah marker yang dikirim ke frontend. 10k marker sekaligus
+	// memberatkan browser; frontend sebaiknya memakai clustering atau load
+	// bertahap untuk dataset besar.
+	mapLimit := 2000
+	if v, err2 := parseIntQuery(c, "limit", 2000); err2 == nil && v > 0 && v <= 10000 {
+		mapLimit = v
+	}
+
 	query := `
 		SELECT c.id, c.customer_code, c.customer_name, c.ip_address,
 		       c.latitude, c.longitude, c.vpn_id, COALESCE(v.name, ''),
@@ -86,7 +95,10 @@ func MapCustomers(c *gin.Context) {
 	if vpnID != "" {
 		query += fmt.Sprintf(" AND c.vpn_id = $%d", argID)
 		args = append(args, vpnID)
+		argID++
 	}
+	query += fmt.Sprintf(" LIMIT $%d", argID)
+	args = append(args, mapLimit)
 
 	rows, err := database.Pool.Query(ctx, query, args...)
 	if err != nil {
