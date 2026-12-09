@@ -5,7 +5,7 @@ import { create } from "zustand";
 import { subscribeWithSelector } from "zustand/middleware";
 import type { MapCustomer, MapFeature, VpnItem } from "@/components/monitoring/maplibre-view";
 
-interface DashboardStats {
+export interface DashboardStats {
   total_customers: number;
   online_count: number;
   offline_count: number;

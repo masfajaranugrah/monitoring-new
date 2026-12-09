@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useCallback } from "react";
-import { useMonitoringStore } from "@/lib/monitoring-store";
+import { useMonitoringStore, type DashboardStats } from "@/lib/monitoring-store";
+import type { MapCustomer, MapFeature, VpnItem } from "@/components/monitoring/maplibre-view";
 import { getToken, api } from "@/lib/monitoring-api";
 import * as msgpackr from "msgpackr";
 
@@ -59,16 +60,13 @@ export function MapSSEClient() {
 
     es.addEventListener("status", (event) => {
       try {
-        // Try MessagePack first (binary), fallback to JSON
         let data: CompactStatus[];
-        if (event.data instanceof ArrayBuffer || typeof event.data === "string") {
-          try {
-            data = decoder.decode(event.data);
-          } catch {
-            data = JSON.parse(event.data);
-          }
+        if (event.data instanceof ArrayBuffer) {
+          data = decoder.decode(new Uint8Array(event.data)) as CompactStatus[];
+        } else if (typeof event.data === "string") {
+          data = JSON.parse(event.data) as CompactStatus[];
         } else {
-          data = JSON.parse(event.data);
+          data = event.data as CompactStatus[];
         }
 
         // Batch updates
@@ -135,10 +133,10 @@ export function MapSSEClient() {
   const loadInitialData = useCallback(async () => {
     try {
       const [statsRes, customersRes, featuresRes, vpnsRes] = await Promise.allSettled([
-        api.get("/api/dashboard/stats"),
-        api.get("/api/map/customers"),
-        api.get("/api/map/features"),
-        api.get("/api/vpn"),
+        api.get<DashboardStats>("/api/dashboard/stats"),
+        api.get<MapCustomer[] | { data?: MapCustomer[] }>("/api/map/customers"),
+        api.get<MapFeature[] | { data?: MapFeature[] }>("/api/map/features"),
+        api.get<VpnItem[] | { data?: VpnItem[] }>("/api/vpn"),
       ]);
 
       if (statsRes.status === "fulfilled" && statsRes.value) {
@@ -147,17 +145,13 @@ export function MapSSEClient() {
       if (customersRes.status === "fulfilled") {
         const raw = customersRes.value;
         const list = Array.isArray(raw) ? raw : raw?.data || [];
-        const uniq = Array.from(new Map(list.map((c: any) => [c.id, c])).values());
-        const prev: Record<number, string> = {};
-        uniq.forEach((c: any) => { prev[c.id] = c.status; });
+        const uniq = Array.from(new Map(list.map((c) => [c.id, c])).values());
         setCustomers(uniq);
-        // Update prevStatus in store
-        // This will be done via the store's internal state
       }
       if (featuresRes.status === "fulfilled") {
         const raw = featuresRes.value;
         const list = Array.isArray(raw) ? raw : raw?.data || [];
-        setFeatures(Array.from(new Map(list.map((f: any) => [f.id, f])).values()));
+        setFeatures(Array.from(new Map(list.map((f) => [f.id, f])).values()));
       }
       if (vpnsRes.status === "fulfilled") {
         const raw = vpnsRes.value;

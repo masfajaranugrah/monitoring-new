@@ -145,7 +145,7 @@ const decoder = new msgpackr.Decoder();
 
 // Handle messages from main thread
 self.onmessage = (e: MessageEvent) => {
-  const data = e.data instanceof ArrayBuffer ? decoder.decode(e.data) : e.data;
+  const data = e.data instanceof ArrayBuffer ? decoder.decode(new Uint8Array(e.data)) : e.data;
   const msg = data as WorkerMessage;
 
   try {

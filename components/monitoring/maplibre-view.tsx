@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useCallback, useImperativeHandle, forwardRef, useMemo } from "react";
-import maplibregl from "maplibre-gl";
+import * as maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { GeoJSONGeometry } from "@/components/monitoring/map-view";
 
@@ -28,6 +28,14 @@ export type MapFeature = {
   description?: string;
   geometry: GeoJSONGeometry | null;
   properties?: Record<string, unknown>;
+};
+
+export type VpnItem = {
+  id: number;
+  name: string;
+  vpn_type?: string;
+  status?: string;
+  latency_ms?: number | null;
 };
 
 export type MapViewHandle = {
@@ -88,18 +96,15 @@ export const MapLibreView = forwardRef<MapViewHandle, {
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
 
-    // Set MapLibre token (using free Stadia Maps or OpenMapTiles)
-    // For production, use your own tile server or a provider token
-    maplibregl.config.API_URL = "https://api.maptiler.com/maps/";
-
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
       style: "https://api.maptiler.com/maps/streets-v2/style.json?key=YOUR_MAPTILER_KEY", // Replace with your key or use OSM style
       center: [106.8456, -6.2088], // Jakarta default
       zoom: 10,
-      attributionControl: true,
-      preserveDrawingBuffer: true,
-      antialias: true,
+      canvasContextAttributes: {
+        preserveDrawingBuffer: true,
+        antialias: true,
+      },
     });
 
     mapRef.current = map;
@@ -143,11 +148,14 @@ export const MapLibreView = forwardRef<MapViewHandle, {
       if (features.length > 0 && features[0].properties?.cluster_id) {
         const clusterId = features[0].properties.cluster_id;
         if (customerSourceRef.current) {
-          customerSourceRef.current.getClusterExpansionZoom(clusterId, (err, zoom) => {
-            if (!err && zoom !== undefined) {
-              map.easeTo({ center: e.lngLat, zoom: zoom + 1 });
-            }
-          });
+          customerSourceRef.current
+            .getClusterExpansionZoom(clusterId)
+            .then((zoom) => {
+              if (zoom !== undefined) {
+                map.easeTo({ center: e.lngLat, zoom: zoom + 1 });
+              }
+            })
+            .catch(() => {});
         }
       }
       setTimeout(() => { clusterClickZoomRef.current = false; }, 100);
@@ -611,7 +619,7 @@ export const MapLibreView = forwardRef<MapViewHandle, {
     if (!onDrawComplete || drawPointsRef.current.length < 3) return;
     const coords = drawPointsRef.current.map(p => [p.lng, p.lat]);
     coords.push(coords[0]); // Close ring
-    onDrawComplete({ type: "polygon", latlngs: drawPointsRef.current });
+    onDrawComplete({ type: "polygon", latlng: drawPointsRef.current });
     cancelDraw();
   }, [onDrawComplete]);
 
