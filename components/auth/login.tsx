@@ -62,7 +62,7 @@ export function Login() {
           <div className="flex size-8 items-center justify-center rounded-lg bg-foreground text-background">
             <RadioTower className="size-4" />
           </div>
-          Nexora NOC
+          JERNIHNET
         </Link>
 
         <div className="hero-in flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -87,7 +87,7 @@ export function Login() {
             </h1>
 
             <p className="hero-in mt-6 max-w-lg text-base leading-7 text-muted-foreground">
-              Welcome to Nexora NOC. Monitor customer uptime, track ping latency,
+              Welcome to JERNIHNET. Monitor customer uptime, track ping latency,
               manage VPN tunnels, inspect optical modem diagnostics, and control
               backups from one unified workspace.
             </p>
@@ -120,7 +120,7 @@ export function Login() {
               <div className="flex size-8 items-center justify-center rounded-lg bg-foreground text-background">
                 <Router className="size-4" />
               </div>
-              <span className="text-sm font-semibold">Nexora NOC</span>
+              <span className="text-sm font-semibold">JERNIHNET</span>
             </div>
 
             <h2 className="text-xl font-semibold tracking-tight">Welcome back</h2>
@@ -226,7 +226,7 @@ export function Login() {
 
       {/* Footer */}
       <footer className="hero-in relative z-20 flex flex-col items-center justify-between gap-4 px-6 pb-6 pt-4 text-xs text-muted-foreground sm:flex-row sm:px-10 lg:px-12">
-        <p>© {new Date().getFullYear()} Nexora NOC. Network Operations Dashboard.</p>
+        <p>© {new Date().getFullYear()} JERNIHNET. Network Operations Dashboard.</p>
         <div className="flex items-center gap-4">
           <span>ICMP Monitor</span>
           <span>VPN Manager</span>
