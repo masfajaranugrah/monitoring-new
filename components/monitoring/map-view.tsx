@@ -230,8 +230,9 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   const rendererRef = useRef<L.Canvas | null>(null);
 
   // Separate layer groups for each data type
-  const clusterLayerRef = useRef<L.LayerGroup | null>(null);  // cluster bubbles + unclustered customer pins
-  const featureLayerRef = useRef<L.LayerGroup | null>(null);  // map features (points/lines/polygons)
+  const clusterLayerRef = useRef<L.LayerGroup | null>(null);   // unclustered customer CircleMarkers
+  const clusterBubbleLayerRef = useRef<L.LayerGroup | null>(null); // cluster bubble markers (rebuilt each viewport change)
+  const featureLayerRef = useRef<L.LayerGroup | null>(null);   // map features (points/lines/polygons)
   const drawPreviewRef = useRef<L.LayerGroup | null>(null);
 
   // Supercluster instance — rebuilt only when customers array changes
@@ -375,6 +376,9 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
     const clusters = sc.getClusters(bbox, zoom);
 
+    // Clear previous cluster bubbles (they change count/position on zoom)
+    clusterBubbleLayerRef.current?.clearLayers();
+
     // Collect which customer ids are currently visible as individual pins
     const visibleIds = new Set<number>();
     for (const cl of clusters) {
@@ -394,7 +398,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     // Add/update each cluster item
     for (const cl of clusters) {
       if (cl.properties.cluster) {
-        // Cluster bubble — always rebuild (count changes on zoom)
+        // Cluster bubble — added to bubble layer (cleared each render)
         const count = cl.properties.point_count as number;
         const [lng, lat] = cl.geometry.coordinates as [number, number];
         const clusterId = cl.properties.cluster_id as number;
@@ -403,7 +407,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
           const expansionZoom = sc.getClusterExpansionZoom(clusterId);
           map.flyTo([lat, lng], Math.min(expansionZoom, 18), { duration: 0.5 });
         });
-        layer.addLayer(marker);
+        clusterBubbleLayerRef.current?.addLayer(marker);
       } else {
         // Individual customer pin — reuse existing marker if already rendered
         const id = cl.properties.customer_id as number;
@@ -451,8 +455,9 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       maxNativeZoom: 19,
     }).addTo(map);
 
-    // Layer order: features → clusters/pins → draw preview
+    // Layer order: features → cluster bubbles → individual pins → draw preview
     featureLayerRef.current = L.layerGroup().addTo(map);
+    clusterBubbleLayerRef.current = L.layerGroup().addTo(map);
     clusterLayerRef.current = L.layerGroup().addTo(map);
 
     // ── Map interaction ──────────────────────────────────────────────────
@@ -534,6 +539,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       map.remove();
       mapRef.current = null;
       clusterLayerRef.current = null;
+      clusterBubbleLayerRef.current = null;
       featureLayerRef.current = null;
       drawPreviewRef.current = null;
       rendererRef.current = null;
