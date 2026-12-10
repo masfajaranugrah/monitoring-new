@@ -111,16 +111,17 @@ function escapeHtml(s: string) {
   );
 }
 
-/** Canvas-based CircleMarker — no DOM element per marker, GPU-composited. */
-function customerCircleMarker(c: MapCustomer, renderer: L.Canvas) {
-  const color = STATUS_COLOR[c.status] ?? "#64748b";
-  return L.circleMarker([Number(c.latitude), Number(c.longitude)], {
-    renderer,
-    radius: 8,
-    fillColor: color,
-    fillOpacity: 0.95,
-    color: "#ffffff",
-    weight: 2,
+/** Original customer icon marker (white badge + icon + red/green status indicator). */
+function customerMarkerIcon(c: MapCustomer) {
+  const status = STATUS_COLOR[c.status] ?? "#64748b";
+  const icon = c.icon || "customer";
+  const html = `<div class="fm-icon fm-icon--customer" style="--fm-color:${status}">${featureIconSvg(icon)}<span class="fm-icon__status" style="background:${status}"></span></div>`;
+  return L.divIcon({
+    className: "fm-icon-wrap",
+    html,
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+    popupAnchor: [0, -16],
   });
 }
 
@@ -132,9 +133,9 @@ function featureDivIcon(f: MapFeature) {
   return L.divIcon({
     className: "fm-icon-wrap",
     html,
-    iconSize: [24, 24],
-    iconAnchor: [12, 12],
-    popupAnchor: [0, -13],
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+    popupAnchor: [0, -16],
   });
 }
 
@@ -236,10 +237,9 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   // ── Map refs ──────────────────────────────────────────────────────────────
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const rendererRef = useRef<L.Canvas | null>(null);
 
   // Separate layer groups for each data type
-  const clusterLayerRef = useRef<L.LayerGroup | null>(null);   // unclustered customer CircleMarkers
+  const clusterLayerRef = useRef<L.LayerGroup | null>(null);   // unclustered customer icon markers in viewport
   const clusterBubbleLayerRef = useRef<L.LayerGroup | null>(null); // cluster bubble markers (rebuilt each viewport change)
   const featureLayerRef = useRef<L.LayerGroup | null>(null);   // map features (points/lines/polygons)
   const drawPreviewRef = useRef<L.LayerGroup | null>(null);
@@ -253,10 +253,10 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   const customerByIdRef = useRef<Map<number, MapCustomer>>(new Map());
   const featureByIdRef = useRef<Map<number, MapFeature>>(new Map());
   const prevCustomerStateRef = useRef<
-    Map<number, { lat: number; lng: number; status: string; popupSig: string }>
+    Map<number, { lat: number; lng: number; status: string; icon: string; popupSig: string }>
   >(new Map());
-  // Map from customer id → CircleMarker for diff-updates
-  const markerMapRef = useRef<Map<number, L.CircleMarker>>(new Map());
+  // Map from customer id → Marker for diff-updates
+  const markerMapRef = useRef<Map<number, L.Marker>>(new Map());
   // Track last zoom/bounds to avoid re-rendering clusters when nothing changed
   const lastClusterKeyRef = useRef<string>("");
 
@@ -426,7 +426,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         const marker = L.marker([lat, lng], { icon: clusterDivIcon(count, offline, warning) });
         marker.on("click", () => {
           const expansionZoom = sc.getClusterExpansionZoom(clusterId);
-          map.flyTo([lat, lng], Math.min(expansionZoom, 18), { duration: 0.5 });
+          map.flyTo([lat, lng], Math.min(expansionZoom, 18), { duration: 0.45 });
         });
         clusterBubbleLayerRef.current?.addLayer(marker);
       } else if ("customer_id" in cl.properties) {
@@ -437,8 +437,9 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         const c = customerByIdRef.current.get(id);
         if (!c) continue;
 
-        const renderer = rendererRef.current!;
-        const m = customerCircleMarker(c, renderer);
+        const m = L.marker([Number(c.latitude), Number(c.longitude)], {
+          icon: customerMarkerIcon(c),
+        });
         // Lazy popup HTML: generated only when opened, never for closed markers
         m.bindPopup(
           () => customerPopupHtml(customerByIdRef.current.get(id) ?? c),
@@ -456,13 +457,8 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     if (!containerRef.current || mapRef.current) return;
     fittedRef.current = false;
 
-    // Canvas renderer — all customer CircleMarkers share one <canvas> element
-    const renderer = L.canvas({ padding: 0.5, tolerance: 6 });
-    rendererRef.current = renderer;
-
     const map = L.map(containerRef.current, {
       zoomControl: false,
-      preferCanvas: true,
     }).setView([-6.9, 110.7], 10);
 
     L.control.zoom({ position: "bottomright" }).addTo(map);
@@ -606,7 +602,6 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       clusterBubbleLayerRef.current = null;
       featureLayerRef.current = null;
       drawPreviewRef.current = null;
-      rendererRef.current = null;
       scRef.current = null;
       markerMap.clear();
       customerById.clear();
@@ -619,7 +614,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   // ── Customer update ───────────────────────────────────────────────────────
   /**
    * Smart diff update:
-   * - Updates O(1) lookup map and in-place canvas marker colors on status flips
+   * - Updates O(1) lookup map and in-place CSS variables on status flips (zero DOM rebuild)
    * - Refreshes popup HTML ONLY if that marker's popup is currently open
    * - Rebuilds Supercluster index ONLY when IDs/coords or statuses change
    *   (latency-only updates skip Supercluster rebuilds completely!)
@@ -627,12 +622,14 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   useEffect(() => {
     const map = mapRef.current;
     const layer = clusterLayerRef.current;
-    const renderer = rendererRef.current;
-    if (!map || !layer || !renderer) return;
+    if (!map || !layer) return;
 
     const prevState = prevCustomerStateRef.current;
     const nextById = new Map<number, MapCustomer>();
-    const nextState = new Map<number, { lat: number; lng: number; status: string; popupSig: string }>();
+    const nextState = new Map<
+      number,
+      { lat: number; lng: number; status: string; icon: string; popupSig: string }
+    >();
     const points: PointFeature<{ customer_id: number; offline: number; warning: number }>[] = [];
     const validCustomers: MapCustomer[] = [];
 
@@ -643,9 +640,10 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       const lng = Number(c.longitude);
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) continue;
 
+      const icon = c.icon || "customer";
       const popupSig = `${c.status}|${c.latency_ms ?? ""}|${c.customer_name}|${c.customer_code ?? ""}|${c.ip_address}|${c.vpn_name ?? ""}`;
       nextById.set(c.id, c);
-      nextState.set(c.id, { lat, lng, status: c.status, popupSig });
+      nextState.set(c.id, { lat, lng, status: c.status, icon, popupSig });
 
       const prev = prevState.get(c.id);
       if (!prev || prev.lat !== lat || prev.lng !== lng || prev.status !== c.status) {
@@ -657,8 +655,18 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         if (!prev || prev.lat !== lat || prev.lng !== lng) {
           existing.setLatLng([lat, lng]);
         }
-        if (!prev || prev.status !== c.status) {
-          existing.setStyle({ fillColor: STATUS_COLOR[c.status] ?? "#64748b" });
+        if (!prev || prev.icon !== icon) {
+          existing.setIcon(customerMarkerIcon(c));
+        } else if (prev.status !== c.status) {
+          const newColor = STATUS_COLOR[c.status] ?? "#64748b";
+          const box = existing.getElement()?.querySelector(".fm-icon") as HTMLElement | null;
+          if (box) {
+            box.style.setProperty("--fm-color", newColor);
+            const dot = box.querySelector(".fm-icon__status") as HTMLElement | null;
+            if (dot) dot.style.background = newColor;
+          } else {
+            existing.setIcon(customerMarkerIcon(c));
+          }
         }
         if (existing.isPopupOpen() && (!prev || prev.popupSig !== popupSig)) {
           existing.setPopupContent(customerPopupHtml(c));
@@ -700,7 +708,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       { customer_id: number; offline: number; warning: number },
       { offline: number; warning: number }
     >({
-      radius: 60,
+      radius: 55,
       maxZoom: 16,
       minPoints: 3,
       map: (props) => ({
@@ -852,36 +860,46 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     <div className="absolute inset-0 overflow-hidden">
       <div ref={containerRef} className="h-full w-full" />
       <style jsx global>{`
-        /* ── Customer markers (canvas-based, no per-marker DOM) ── */
+        /* ── Cluster & icon markers ── */
         .fm-cluster {
           display: flex;
           align-items: center;
           justify-content: center;
           border-radius: 999px;
-          background: #3b82f6;
+          background: #10b981;
           color: #ffffff;
           font-size: 12px;
           font-weight: 700;
           border: 2.5px solid #ffffff;
           box-shadow: 0 4px 12px rgba(15, 23, 42, 0.3);
         }
-        /* ── Feature point markers ── */
         .fm-icon-wrap { background: transparent; border: 0; }
         .leaflet-container { font-family: inherit; background: #eef2f7; }
         .fm-icon {
           display: flex;
           align-items: center;
           justify-content: center;
-          width: 24px;
-          height: 24px;
+          width: 30px;
+          height: 30px;
           border-radius: 999px;
           background: #ffffff;
           border: 2px solid var(--fm-color, #3b82f6);
-          box-shadow: 0 3px 8px rgba(15, 23, 42, 0.25);
+          box-shadow: 0 4px 10px rgba(15, 23, 42, 0.25);
         }
-        .fm-icon svg { width: 14px; height: 14px; }
+        .fm-icon svg { width: 17px; height: 17px; }
         .fm-icon--dot { background: var(--fm-color, #3b82f6); border-color: #ffffff; }
-        .fm-icon--dot svg { width: 10px; height: 10px; }
+        .fm-icon--dot svg { width: 12px; height: 12px; }
+        .fm-icon--customer { position: relative; }
+        .fm-icon__status {
+          position: absolute;
+          right: -2px;
+          bottom: -2px;
+          width: 10px;
+          height: 10px;
+          border: 2px solid #ffffff;
+          border-radius: 999px;
+          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
+        }
         /* ── Distance labels ── */
         .fm-length-label,
         .fm-length-live {
