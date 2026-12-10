@@ -1,32 +1,35 @@
 "use client"
 
-import { useEffect, useSyncExternalStore } from "react"
+import { useEffect, useState } from "react"
 import { useRouter } from "next/navigation"
 import { getToken } from "@/lib/monitoring-api"
 
-const emptySubscribe = () => () => {}
-
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter()
-  const hasToken = useSyncExternalStore(
-    emptySubscribe,
-    () => Boolean(getToken()),
-    () => false,
-  )
+  // Three states: null = belum dicek (SSR/hydration), true = ada token, false = tidak ada
+  const [hasToken, setHasToken] = useState<boolean | null>(null)
 
   useEffect(() => {
-    if (!getToken()) {
+    const token = getToken()
+    if (!token) {
       router.replace("/auth/login")
+      setHasToken(false)
+    } else {
+      setHasToken(true)
     }
   }, [router])
 
-  if (!hasToken) {
+  // Belum selesai hydration — tampilkan spinner sebentar
+  if (hasToken === null) {
     return (
       <div className="flex min-h-svh items-center justify-center bg-background text-sm text-muted-foreground">
         Memeriksa sesi...
       </div>
     )
   }
+
+  // Token tidak ada — redirect sudah dipicu, tampilkan blank agar tidak flicker
+  if (!hasToken) return null
 
   return <>{children}</>
 }

@@ -117,7 +117,9 @@ export const api = {
 export function wsUrl(path = "") {
   if (typeof window === "undefined") return path;
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  // In Next dev (port 3000) connect directly to Go backend.
-  if (window.location.port === "3000") return `${proto}//${window.location.hostname}:8080${path}`;
+  // next dev tidak proxy WebSocket upgrade → langsung ke Go backend port 8080
+  if (process.env.NODE_ENV === "development") {
+    return `${proto}//${window.location.hostname}:8080${path}`;
+  }
   return `${proto}//${window.location.host}${path}`;
 }

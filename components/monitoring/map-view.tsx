@@ -132,18 +132,19 @@ function featureDivIcon(f: MapFeature) {
   return L.divIcon({
     className: "fm-icon-wrap",
     html,
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
-    popupAnchor: [0, -16],
+    iconSize: [24, 24],
+    iconAnchor: [12, 12],
+    popupAnchor: [0, -13],
   });
 }
 
 /** Cluster bubble icon (plain divIcon, no image dependency). */
-function clusterDivIcon(count: number) {
+function clusterDivIcon(count: number, offline = 0, warning = 0) {
   const size = count < 10 ? 32 : count < 100 ? 38 : 44;
+  const bg = offline > 0 ? "#ef4444" : warning > 0 ? "#f59e0b" : "#10b981";
   return L.divIcon({
     className: "",
-    html: `<div class="fm-cluster" style="width:${size}px;height:${size}px">${count}</div>`,
+    html: `<div class="fm-cluster" style="width:${size}px;height:${size}px;background:${bg}">${count}</div>`,
     iconSize: [size, size],
     iconAnchor: [size / 2, size / 2],
   });
@@ -152,16 +153,24 @@ function clusterDivIcon(count: number) {
 function customerPopupHtml(c: MapCustomer) {
   const color = STATUS_COLOR[c.status] ?? "#64748b";
   const latency = c.latency_ms != null ? `${c.latency_ms} ms` : "-";
-  return `<div style="font-family:Inter,system-ui,sans-serif;min-width:180px">
+  const codeRow = c.customer_code
+    ? `<div style="font-size:11px;font-family:ui-monospace,monospace;color:#475569;margin-bottom:2px">ID: ${escapeHtml(c.customer_code)}</div>`
+    : "";
+  const vpnRow = c.vpn_name
+    ? `<div style="font-size:11px;color:#475569;margin-bottom:6px">VPN: <b>${escapeHtml(c.vpn_name)}</b></div>`
+    : "";
+  return `<div style="font-family:Inter,system-ui,sans-serif;min-width:190px">
     <div style="font-weight:600;font-size:13px;margin-bottom:2px">${escapeHtml(c.customer_name || "-")}</div>
-    <div style="font-size:11px;color:#64748b;margin-bottom:6px">${escapeHtml(c.ip_address || "-")}</div>
+    ${codeRow}
+    <div style="font-size:11px;font-family:ui-monospace,monospace;color:#64748b;margin-bottom:${c.vpn_name ? "2" : "6"}px">${escapeHtml(c.ip_address || "-")}</div>
+    ${vpnRow}
     <div style="display:flex;gap:8px;font-size:11px;margin-bottom:8px">
       <span>Status: <b style="color:${color}">${escapeHtml(c.status || "-")}</b></span>
       <span>Latency: ${latency}</span>
     </div>
     <div style="display:flex;gap:6px">
-      <button data-detail="${c.id}" style="font-size:11px;padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;background:#fff;cursor:pointer">Detail</button>
-      <button data-customer-edit="${c.id}" style="font-size:11px;padding:4px 8px;border:1px solid #bfdbfe;border-radius:6px;background:#eff6ff;color:#1d4ed8;cursor:pointer">Edit</button>
+      <button type="button" data-detail="${c.id}" style="font-size:11px;font-weight:600;padding:4px 10px;border:1px solid #0f172a;border-radius:6px;background:#0f172a;color:#fff;cursor:pointer">Detail</button>
+      <button type="button" data-customer-edit="${c.id}" style="font-size:11px;padding:4px 10px;border:1px solid #bfdbfe;border-radius:6px;background:#eff6ff;color:#1d4ed8;cursor:pointer">Edit</button>
     </div>
   </div>`;
 }
@@ -199,8 +208,8 @@ function featurePopupHtml(f: MapFeature) {
     <div style="font-size:11px;color:#64748b;margin-bottom:${length != null || ip ? "4" : "8"}px">${label}</div>
     ${ipRow}${lengthRow}${desc}
     <div style="display:flex;gap:6px">
-      <button data-feature-edit style="font-size:11px;padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;background:#fff;cursor:pointer">Edit</button>
-      <button data-feature-delete style="font-size:11px;padding:4px 8px;border:1px solid #fecaca;border-radius:6px;background:#fff;color:#dc2626;cursor:pointer">Hapus</button>
+      <button type="button" data-feature-edit="${f.id}" style="font-size:11px;padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;background:#fff;cursor:pointer">Edit</button>
+      <button type="button" data-feature-delete="${f.id}" style="font-size:11px;padding:4px 8px;border:1px solid #fecaca;border-radius:6px;background:#fff;color:#dc2626;cursor:pointer">Hapus</button>
     </div>
   </div>`;
 }
@@ -235,8 +244,17 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   const featureLayerRef = useRef<L.LayerGroup | null>(null);   // map features (points/lines/polygons)
   const drawPreviewRef = useRef<L.LayerGroup | null>(null);
 
-  // Supercluster instance — rebuilt only when customers array changes
-  const scRef = useRef<Supercluster | null>(null);
+  // Supercluster instance — rebuilt only when coordinates or status change
+  const scRef = useRef<Supercluster<
+    { customer_id: number; offline: number; warning: number },
+    { offline: number; warning: number }
+  > | null>(null);
+  // O(1) lookup maps for customers & features
+  const customerByIdRef = useRef<Map<number, MapCustomer>>(new Map());
+  const featureByIdRef = useRef<Map<number, MapFeature>>(new Map());
+  const prevCustomerStateRef = useRef<
+    Map<number, { lat: number; lng: number; status: string; popupSig: string }>
+  >(new Map());
   // Map from customer id → CircleMarker for diff-updates
   const markerMapRef = useRef<Map<number, L.CircleMarker>>(new Map());
   // Track last zoom/bounds to avoid re-rendering clusters when nothing changed
@@ -245,6 +263,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   // Drawing state
   const drawVertsRef = useRef<L.LatLng[]>([]);
   const drawModeRef = useRef<DrawMode>(drawMode);
+  const clickToAddRef = useRef<boolean>(Boolean(clickToAdd));
   const suppressClicksUntilRef = useRef(0);
   const fittedRef = useRef(false);
 
@@ -257,7 +276,6 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   const onFeatureEditRef = useRef(onFeatureEdit);
   const onFeatureDeleteRef = useRef(onFeatureDelete);
   const onCustomerEditRef = useRef(onCustomerEdit);
-  const customersRef = useRef(customers);
 
   // Keep refs in sync without re-creating effects
   onMapClickRef.current = onMapClick;
@@ -268,7 +286,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   onFeatureEditRef.current = onFeatureEdit;
   onFeatureDeleteRef.current = onFeatureDelete;
   onCustomerEditRef.current = onCustomerEdit;
-  customersRef.current = customers;
+  clickToAddRef.current = Boolean(clickToAdd);
 
   // ── Draw helpers ──────────────────────────────────────────────────────────
 
@@ -360,7 +378,8 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     const map = mapRef.current;
     const sc = scRef.current;
     const layer = clusterLayerRef.current;
-    if (!map || !sc || !layer) return;
+    const bubbleLayer = clusterBubbleLayerRef.current;
+    if (!map || !sc || !layer || !bubbleLayer) return;
 
     const zoom = Math.round(map.getZoom());
     const bounds = map.getBounds();
@@ -382,8 +401,8 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     // Collect which customer ids are currently visible as individual pins
     const visibleIds = new Set<number>();
     for (const cl of clusters) {
-      if (!cl.properties.cluster) {
-        visibleIds.add(cl.properties.customer_id as number);
+      if (!("cluster" in cl.properties && cl.properties.cluster) && "customer_id" in cl.properties) {
+        visibleIds.add(cl.properties.customer_id);
       }
     }
 
@@ -397,35 +416,34 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
     // Add/update each cluster item
     for (const cl of clusters) {
-      if (cl.properties.cluster) {
+      if ("cluster" in cl.properties && cl.properties.cluster) {
         // Cluster bubble — added to bubble layer (cleared each render)
-        const count = cl.properties.point_count as number;
+        const count = cl.properties.point_count;
+        const offline = Number(cl.properties.offline || 0);
+        const warning = Number(cl.properties.warning || 0);
         const [lng, lat] = cl.geometry.coordinates as [number, number];
-        const clusterId = cl.properties.cluster_id as number;
-        const marker = L.marker([lat, lng], { icon: clusterDivIcon(count) });
+        const clusterId = cl.properties.cluster_id;
+        const marker = L.marker([lat, lng], { icon: clusterDivIcon(count, offline, warning) });
         marker.on("click", () => {
           const expansionZoom = sc.getClusterExpansionZoom(clusterId);
           map.flyTo([lat, lng], Math.min(expansionZoom, 18), { duration: 0.5 });
         });
         clusterBubbleLayerRef.current?.addLayer(marker);
-      } else {
+      } else if ("customer_id" in cl.properties) {
         // Individual customer pin — reuse existing marker if already rendered
-        const id = cl.properties.customer_id as number;
+        const id = cl.properties.customer_id;
         if (markerMapRef.current.has(id)) continue;
 
-        const c = customersRef.current.find((x) => x.id === id);
+        const c = customerByIdRef.current.get(id);
         if (!c) continue;
 
         const renderer = rendererRef.current!;
         const m = customerCircleMarker(c, renderer);
-        m.bindPopup(customerPopupHtml(c), { maxWidth: 260 });
-        m.on("popupopen", () => {
-          const el = m.getPopup()?.getElement();
-          const btn = el?.querySelector(`[data-detail="${c.id}"]`) as HTMLButtonElement | null;
-          if (btn) btn.onclick = () => onOpenDetailRef.current?.(c);
-          const editBtn = el?.querySelector(`[data-customer-edit="${c.id}"]`) as HTMLButtonElement | null;
-          if (editBtn) editBtn.onclick = () => onCustomerEditRef.current?.(c);
-        });
+        // Lazy popup HTML: generated only when opened, never for closed markers
+        m.bindPopup(
+          () => customerPopupHtml(customerByIdRef.current.get(id) ?? c),
+          { maxWidth: 260 },
+        );
         m.addTo(layer);
         markerMapRef.current.set(id, m);
       }
@@ -439,7 +457,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     fittedRef.current = false;
 
     // Canvas renderer — all customer CircleMarkers share one <canvas> element
-    const renderer = L.canvas({ padding: 0.5 });
+    const renderer = L.canvas({ padding: 0.5, tolerance: 6 });
     rendererRef.current = renderer;
 
     const map = L.map(containerRef.current, {
@@ -515,7 +533,47 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     map.on("dblclick", handleDblClick);
     map.on("contextmenu", handleContextMenu);
     map.on("mousemove", handleMouseMove);
+    map.on("popupopen", (ev) => {
+      if (drawModeRef.current || clickToAddRef.current) {
+        map.closePopup(ev.popup);
+      }
+    });
     document.addEventListener("keydown", handleKeyDown);
+
+    // Single delegated click listener on popupPane so live popup updates never break Detail/Edit buttons
+    const popupPane = map.getPanes().popupPane;
+    const handlePopupClick = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+      const detailBtn = target.closest("[data-detail]") as HTMLElement | null;
+      if (detailBtn) {
+        const id = Number(detailBtn.getAttribute("data-detail"));
+        const c = customerByIdRef.current.get(id);
+        if (c) onOpenDetailRef.current?.(c);
+        return;
+      }
+      const editCustBtn = target.closest("[data-customer-edit]") as HTMLElement | null;
+      if (editCustBtn) {
+        const id = Number(editCustBtn.getAttribute("data-customer-edit"));
+        const c = customerByIdRef.current.get(id);
+        if (c) onCustomerEditRef.current?.(c);
+        return;
+      }
+      const editFeatBtn = target.closest("[data-feature-edit]") as HTMLElement | null;
+      if (editFeatBtn) {
+        const id = Number(editFeatBtn.getAttribute("data-feature-edit"));
+        const f = featureByIdRef.current.get(id);
+        if (f) onFeatureEditRef.current?.(f);
+        return;
+      }
+      const delFeatBtn = target.closest("[data-feature-delete]") as HTMLElement | null;
+      if (delFeatBtn) {
+        const id = Number(delFeatBtn.getAttribute("data-feature-delete"));
+        const f = featureByIdRef.current.get(id);
+        if (f) onFeatureDeleteRef.current?.(f);
+      }
+    };
+    popupPane.addEventListener("click", handlePopupClick);
 
     // Re-render clusters whenever viewport changes (after animation settles)
     map.on("moveend", renderClusters);
@@ -530,12 +588,18 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     ro.observe(containerRef.current);
     window.addEventListener("resize", invalidate);
 
+    const markerMap = markerMapRef.current;
+    const customerById = customerByIdRef.current;
+    const featureById = featureByIdRef.current;
+    const prevCustomerState = prevCustomerStateRef.current;
+
     return () => {
       clearTimeout(t1);
       clearTimeout(t2);
       ro.disconnect();
       window.removeEventListener("resize", invalidate);
       document.removeEventListener("keydown", handleKeyDown);
+      popupPane.removeEventListener("click", handlePopupClick);
       map.remove();
       mapRef.current = null;
       clusterLayerRef.current = null;
@@ -544,18 +608,21 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       drawPreviewRef.current = null;
       rendererRef.current = null;
       scRef.current = null;
-      markerMapRef.current.clear();
+      markerMap.clear();
+      customerById.clear();
+      featureById.clear();
+      prevCustomerState.clear();
       lastClusterKeyRef.current = "";
     };
   }, [finishDraw, renderDrawPreview, renderClusters]);
 
   // ── Customer update ───────────────────────────────────────────────────────
   /**
-   * Rebuilds Supercluster index and applies a diff to existing markers.
-   * - New customers → add marker
-   * - Removed customers → remove marker
-   * - Status changed → update fillColor in-place (no DOM rebuild)
-   * - Triggers cluster re-render if viewport is active
+   * Smart diff update:
+   * - Updates O(1) lookup map and in-place canvas marker colors on status flips
+   * - Refreshes popup HTML ONLY if that marker's popup is currently open
+   * - Rebuilds Supercluster index ONLY when IDs/coords or statuses change
+   *   (latency-only updates skip Supercluster rebuilds completely!)
    */
   useEffect(() => {
     const map = mapRef.current;
@@ -563,49 +630,97 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     const renderer = rendererRef.current;
     if (!map || !layer || !renderer) return;
 
-    // Build GeoJSON points for Supercluster
-    const points: PointFeature<{ customer_id: number }>[] = [];
+    const prevState = prevCustomerStateRef.current;
+    const nextById = new Map<number, MapCustomer>();
+    const nextState = new Map<number, { lat: number; lng: number; status: string; popupSig: string }>();
+    const points: PointFeature<{ customer_id: number; offline: number; warning: number }>[] = [];
     const validCustomers: MapCustomer[] = [];
+
+    let needsClusterRebuild = false;
 
     for (const c of customers) {
       const lat = Number(c.latitude);
       const lng = Number(c.longitude);
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) continue;
+
+      const popupSig = `${c.status}|${c.latency_ms ?? ""}|${c.customer_name}|${c.customer_code ?? ""}|${c.ip_address}|${c.vpn_name ?? ""}`;
+      nextById.set(c.id, c);
+      nextState.set(c.id, { lat, lng, status: c.status, popupSig });
+
+      const prev = prevState.get(c.id);
+      if (!prev || prev.lat !== lat || prev.lng !== lng || prev.status !== c.status) {
+        needsClusterRebuild = true;
+      }
+
+      const existing = markerMapRef.current.get(c.id);
+      if (existing) {
+        if (!prev || prev.lat !== lat || prev.lng !== lng) {
+          existing.setLatLng([lat, lng]);
+        }
+        if (!prev || prev.status !== c.status) {
+          existing.setStyle({ fillColor: STATUS_COLOR[c.status] ?? "#64748b" });
+        }
+        if (existing.isPopupOpen() && (!prev || prev.popupSig !== popupSig)) {
+          existing.setPopupContent(customerPopupHtml(c));
+        }
+      }
+
       points.push({
         type: "Feature",
         geometry: { type: "Point", coordinates: [lng, lat] },
-        properties: { customer_id: c.id },
+        properties: {
+          customer_id: c.id,
+          offline: c.status === "OFFLINE" ? 1 : 0,
+          warning: c.status === "WARNING" ? 1 : 0,
+        },
       });
       validCustomers.push(c);
     }
 
-    // Rebuild Supercluster index
-    const sc = new Supercluster({ radius: 60, maxZoom: 16, minPoints: 3 });
-    sc.load(points);
-    scRef.current = sc;
-
-    // ── Diff existing individual markers ─────────────────────────────────
-    const newIds = new Set(validCustomers.map((c) => c.id));
-
-    // Remove markers for customers that no longer exist
-    for (const [id, marker] of markerMapRef.current) {
-      if (!newIds.has(id)) {
-        layer.removeLayer(marker);
-        markerMapRef.current.delete(id);
+    if (prevState.size !== nextState.size) {
+      needsClusterRebuild = true;
+    } else if (!needsClusterRebuild) {
+      for (const id of prevState.keys()) {
+        if (!nextState.has(id)) {
+          needsClusterRebuild = true;
+          break;
+        }
       }
     }
 
-    // Update status color in-place for existing markers; add markers for new ones
-    for (const c of validCustomers) {
-      const existing = markerMapRef.current.get(c.id);
-      if (existing) {
-        const newColor = STATUS_COLOR[c.status] ?? "#64748b";
-        // setStyle is cheap — just updates canvas fill, no DOM thrash
-        existing.setStyle({ fillColor: newColor });
-        // Refresh popup HTML so latency/status text stays current
-        existing.setPopupContent(customerPopupHtml(c));
+    customerByIdRef.current = nextById;
+    prevCustomerStateRef.current = nextState;
+
+    if (!needsClusterRebuild && scRef.current) {
+      return;
+    }
+
+    // Rebuild Supercluster index only when membership, coordinates, or statuses changed
+    const sc = new Supercluster<
+      { customer_id: number; offline: number; warning: number },
+      { offline: number; warning: number }
+    >({
+      radius: 60,
+      maxZoom: 16,
+      minPoints: 3,
+      map: (props) => ({
+        offline: props.offline,
+        warning: props.warning,
+      }),
+      reduce: (acc, props) => {
+        acc.offline += props.offline;
+        acc.warning += props.warning;
+      },
+    });
+    sc.load(points);
+    scRef.current = sc;
+
+    // Remove markers for customers that no longer exist
+    for (const [id, marker] of markerMapRef.current) {
+      if (!nextState.has(id)) {
+        layer.removeLayer(marker);
+        markerMapRef.current.delete(id);
       }
-      // If not in map, renderClusters() will add it when viewport is checked
     }
 
     // Auto-fit on first meaningful data load
@@ -619,7 +734,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
     // Force cluster re-render with new index
     lastClusterKeyRef.current = "";
-    renderClusters();
+    requestAnimationFrame(() => renderClusters());
   }, [customers, renderClusters]);
 
   // ── Feature layer update ──────────────────────────────────────────────────
@@ -631,16 +746,10 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     const layer = featureLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
-
-    const bindActions = (el: HTMLElement | null | undefined, feature: MapFeature) => {
-      if (!el) return;
-      const editBtn = el.querySelector("[data-feature-edit]") as HTMLButtonElement | null;
-      if (editBtn) editBtn.onclick = () => onFeatureEditRef.current?.(feature);
-      const delBtn = el.querySelector("[data-feature-delete]") as HTMLButtonElement | null;
-      if (delBtn) delBtn.onclick = () => onFeatureDeleteRef.current?.(feature);
-    };
+    const nextFeatureMap = new Map<number, MapFeature>();
 
     for (const f of features || []) {
+      nextFeatureMap.set(f.id, f);
       if (!f.geometry?.type) continue;
 
       const isPoint =
@@ -656,8 +765,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         const lat = Number(pair[1]);
         if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
         const marker = L.marker([lat, lng], { icon: featureDivIcon(f) });
-        marker.bindPopup(featurePopupHtml(f));
-        marker.on("popupopen", () => bindActions(marker.getPopup()?.getElement(), f));
+        marker.bindPopup(() => featurePopupHtml(featureByIdRef.current.get(f.id) ?? f));
         marker.addTo(layer);
         continue;
       }
@@ -672,8 +780,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         },
       });
       geoLayer.eachLayer((l) => {
-        l.bindPopup(featurePopupHtml(f));
-        l.on("popupopen", () => bindActions(l.getPopup()?.getElement(), f));
+        l.bindPopup(() => featurePopupHtml(featureByIdRef.current.get(f.id) ?? f));
       });
 
       // Distance label on line midpoint
@@ -689,6 +796,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
       geoLayer.addTo(layer);
     }
+    featureByIdRef.current = nextFeatureMap;
   }, [features]);
 
   // ── Draw mode switch ──────────────────────────────────────────────────────
@@ -764,16 +872,16 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
           display: flex;
           align-items: center;
           justify-content: center;
-          width: 34px;
-          height: 34px;
+          width: 24px;
+          height: 24px;
           border-radius: 999px;
           background: #ffffff;
           border: 2px solid var(--fm-color, #3b82f6);
-          box-shadow: 0 6px 14px rgba(15, 23, 42, 0.28);
+          box-shadow: 0 3px 8px rgba(15, 23, 42, 0.25);
         }
-        .fm-icon svg { width: 20px; height: 20px; }
+        .fm-icon svg { width: 14px; height: 14px; }
         .fm-icon--dot { background: var(--fm-color, #3b82f6); border-color: #ffffff; }
-        .fm-icon--dot svg { width: 14px; height: 14px; }
+        .fm-icon--dot svg { width: 10px; height: 10px; }
         /* ── Distance labels ── */
         .fm-length-label,
         .fm-length-live {

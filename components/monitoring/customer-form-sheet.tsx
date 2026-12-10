@@ -53,6 +53,14 @@ export type CustomerRecord = {
 export type VpnOption = {
   id: number
   name: string
+  status?: string
+}
+
+export type SavedCustomerMeta = {
+  id?: number
+  isNew: boolean
+  latitude: number
+  longitude: number
 }
 
 type FormState = {
@@ -130,22 +138,25 @@ export function CustomerFormSheet({
   customer,
   vpns,
   onSaved,
+  initialLatLng,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   customer: CustomerRecord | null
   vpns: VpnOption[]
-  onSaved: () => void
+  onSaved: (saved?: SavedCustomerMeta) => void | Promise<void>
+  initialLatLng?: { lat: number; lng: number }
 }) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-lg">
+      <SheetContent side="right" className="z-[1200] w-full overflow-y-auto sm:max-w-lg">
         <CustomerFormBody
-          key={`${open ? "open" : "closed"}-${customer?.id ?? "new"}`}
+          key={`${open ? "open" : "closed"}-${customer?.id ?? "new"}-${initialLatLng?.lat ?? 0}-${initialLatLng?.lng ?? 0}`}
           customer={customer}
           vpns={vpns}
           onClose={() => onOpenChange(false)}
           onSaved={onSaved}
+          initialLatLng={initialLatLng}
         />
       </SheetContent>
     </Sheet>
@@ -157,13 +168,23 @@ function CustomerFormBody({
   vpns,
   onClose,
   onSaved,
+  initialLatLng,
 }: {
   customer: CustomerRecord | null
   vpns: VpnOption[]
   onClose: () => void
-  onSaved: () => void
+  onSaved: (saved?: SavedCustomerMeta) => void | Promise<void>
+  initialLatLng?: { lat: number; lng: number }
 }) {
-  const [form, setForm] = useState<FormState>(() => makeInitialState(customer))
+  const [form, setForm] = useState<FormState>(() => {
+    const base = makeInitialState(customer)
+    // Jika form baru (bukan edit) dan ada koordinat dari klik peta, pakai itu
+    if (!customer && initialLatLng) {
+      base.latitude  = String(parseFloat(initialLatLng.lat.toFixed(6)))
+      base.longitude = String(parseFloat(initialLatLng.lng.toFixed(6)))
+    }
+    return base
+  })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const [showModem, setShowModem] = useState(
@@ -189,8 +210,10 @@ function CustomerFormBody({
       return
     }
 
+    const customerCode = form.customer_code.trim() || (customer?.customer_code || "")
+
     const payload: Record<string, unknown> = {
-      customer_code: form.customer_code.trim(),
+      customer_code: customerCode,
       customer_name: form.customer_name.trim(),
       ip_address: form.ip_address.trim(),
       latitude: lat,
@@ -214,13 +237,20 @@ function CustomerFormBody({
 
     setSaving(true)
     try {
+      let savedId = customer?.id
       if (customer) {
         await api.put(`/api/customers/${customer.id}`, payload)
       } else {
-        await api.post("/api/customers", payload)
+        const res = await api.post<{ id?: number }>("/api/customers", payload)
+        if (res?.id) savedId = res.id
       }
       onClose()
-      onSaved()
+      await onSaved({
+        id: savedId,
+        isNew: !customer,
+        latitude: lat,
+        longitude: lng,
+      })
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal menyimpan pelanggan.")
     } finally {
@@ -242,12 +272,12 @@ function CustomerFormBody({
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col gap-4 px-4 pb-4">
           <div className="grid grid-cols-2 gap-3">
             <div className="grid gap-1.5">
-              <Label htmlFor="cust-code">Kode Pelanggan</Label>
+              <Label htmlFor="cust-code">Nomer ID / Kode Pelanggan</Label>
               <Input
                 id="cust-code"
                 value={form.customer_code}
                 onChange={(e) => update("customer_code", e.target.value)}
-                placeholder="Auto jika kosong"
+                placeholder="Auto jika kosong (mis. CO-001)"
               />
             </div>
             <div className="grid gap-1.5">
@@ -311,7 +341,7 @@ function CustomerFormBody({
                 <option value="">Tanpa VPN (Direct)</option>
                 {vpns.map((v) => (
                   <option key={v.id} value={String(v.id)}>
-                    {v.name}
+                    {v.name}{v.status ? ` (${v.status})` : ""}
                   </option>
                 ))}
               </select>

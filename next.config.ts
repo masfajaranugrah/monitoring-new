@@ -1,10 +1,12 @@
-
 import type { NextConfig } from "next"
 
 const backend = process.env.BACKEND_URL || "http://localhost:8080"
 
 const nextConfig: NextConfig = {
   basePath: process.env.NEXT_PUBLIC_BASE_PATH || "",
+
+  // Izinkan akses dari IP lokal saat development (next dev)
+  allowedDevOrigins: ["*"],
 
   async rewrites() {
     return [
@@ -14,7 +16,6 @@ const nextConfig: NextConfig = {
     ]
   },
 
-  // Static hosting image support
   images: {
     unoptimized: true,
   },
