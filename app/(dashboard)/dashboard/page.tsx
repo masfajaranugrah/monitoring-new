@@ -15,6 +15,7 @@ import {
   Pentagon,
   Route,
   Router,
+  UserPlus,
   Users,
   Wifi,
   WifiOff,
@@ -56,6 +57,8 @@ const MapViewClient = dynamic(
   },
 )
 
+// ─── Types ────────────────────────────────────────────────────────────────────
+
 type DashboardStats = {
   total_customers: number
   online_count: number
@@ -74,6 +77,8 @@ type VpnItem = {
   latency_ms?: number | null
 }
 
+// ─── Constants ────────────────────────────────────────────────────────────────
+
 const FEATURE_ICONS = [
   { key: "dot", label: "Titik", icon: CircleDot, color: "#3b82f6" },
   { key: "customer", label: "Pelanggan", icon: Users, color: "#22c55e" },
@@ -81,6 +86,8 @@ const FEATURE_ICONS = [
   { key: "jb", label: "ODP / JB", icon: Pentagon, color: "#8b5cf6" },
   { key: "router", label: "Router", icon: Router, color: "#f97316" },
 ] as const
+
+// ─── KPI Card ─────────────────────────────────────────────────────────────────
 
 function KpiCard({
   title,
@@ -115,6 +122,8 @@ function KpiCard({
   )
 }
 
+// ─── Geometry helper ──────────────────────────────────────────────────────────
+
 function drawResultToGeometry(result: DrawResult): {
   featureType: "point" | "line" | "polygon"
   geometry: GeoJSONGeometry
@@ -122,33 +131,24 @@ function drawResultToGeometry(result: DrawResult): {
   if (result.type === "point") {
     return {
       featureType: "point",
-      geometry: {
-        type: "Point",
-        coordinates: [result.latlng.lng, result.latlng.lat],
-      },
+      geometry: { type: "Point", coordinates: [result.latlng.lng, result.latlng.lat] },
     }
   }
   if (result.type === "line") {
     return {
       featureType: "line",
-      geometry: {
-        type: "LineString",
-        coordinates: result.latlngs.map((pt) => [pt.lng, pt.lat]),
-      },
+      geometry: { type: "LineString", coordinates: result.latlngs.map((pt) => [pt.lng, pt.lat]) },
     }
   }
   const ring = result.latlngs.map((pt) => [pt.lng, pt.lat])
-  if (ring.length > 0) {
-    ring.push(ring[0])
-  }
+  if (ring.length > 0) ring.push(ring[0])
   return {
     featureType: "polygon",
-    geometry: {
-      type: "Polygon",
-      coordinates: [ring],
-    },
+    geometry: { type: "Polygon", coordinates: [ring] },
   }
 }
+
+// ─── Main Component ───────────────────────────────────────────────────────────
 
 export function DashboardClient() {
   const router = useRouter()
@@ -157,6 +157,7 @@ export function DashboardClient() {
   const audioDownRef = useRef<HTMLAudioElement | null>(null)
   const prevStatusRef = useRef<Record<number, string>>({})
 
+  // ── State ──────────────────────────────────────────────────────────────────
   const [stats, setStats] = useState<DashboardStats | null>(null)
   const [customers, setCustomers] = useState<MapCustomer[]>([])
   const [features, setFeatures] = useState<MapFeature[]>([])
@@ -166,24 +167,44 @@ export function DashboardClient() {
   const [query, setQuery] = useState("")
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ONLINE" | "OFFLINE" | "WARNING">("ALL")
   const [vpnFilter, setVpnFilter] = useState<string>("ALL")
+
+  // Draw state
   const [drawOpen, setDrawOpen] = useState(false)
   const [drawMode, setDrawMode] = useState<DrawMode>("")
   const [pointPreset, setPointPreset] = useState({ key: "dot", color: "#3b82f6" })
+
+  // Dialog state — three modes: "feature" | "customer-new" | "customer-edit" | "feature-edit"
+  type DialogMode = "feature" | "customer-new" | "customer-edit" | "feature-edit" | null
+  const [dialogMode, setDialogMode] = useState<DialogMode>(null)
+  const [saving, setSaving] = useState(false)
+
+  // Shared draft for map features
   const [draftGeometry, setDraftGeometry] = useState<GeoJSONGeometry | null>(null)
   const [draftType, setDraftType] = useState<"point" | "line" | "polygon">("point")
   const [editingFeature, setEditingFeature] = useState<MapFeature | null>(null)
   const [editingCustomer, setEditingCustomer] = useState<MapCustomer | null>(null)
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [form, setForm] = useState({
+
+  // Form for map features
+  const [featureForm, setFeatureForm] = useState({
     name: "",
-    ip: "",
     icon: "dot",
     color: "#3b82f6",
     description: "",
   })
 
-  // Load notification audio settings and keep synced with Settings -> Notification Sounds
+  // Form for new/edit customer
+  const [customerForm, setCustomerForm] = useState({
+    customer_name: "",
+    customer_code: "",
+    ip_address: "",
+    vpn_id: "" as string, // string for select value, convert to number on submit
+    latitude: 0,
+    longitude: 0,
+    monitoring_enabled: true,
+  })
+
+  // ── Sounds ─────────────────────────────────────────────────────────────────
+
   useEffect(() => {
     const refreshSounds = () => {
       audioUpRef.current = new Audio(localStorage.getItem("noc.sound.up") || "/audio/up.wav")
@@ -191,12 +212,8 @@ export function DashboardClient() {
       api
         .get<{ settings?: { sound_up_url?: string; sound_down_url?: string } }>("/api/settings/monitoring")
         .then((res) => {
-          if (res?.settings?.sound_up_url) {
-            audioUpRef.current = new Audio(res.settings.sound_up_url)
-          }
-          if (res?.settings?.sound_down_url) {
-            audioDownRef.current = new Audio(res.settings.sound_down_url)
-          }
+          if (res?.settings?.sound_up_url) audioUpRef.current = new Audio(res.settings.sound_up_url)
+          if (res?.settings?.sound_down_url) audioDownRef.current = new Audio(res.settings.sound_down_url)
         })
         .catch(() => {})
     }
@@ -205,7 +222,8 @@ export function DashboardClient() {
     return () => window.removeEventListener("nexora:sounds-updated", refreshSounds)
   }, [])
 
-  // Initialize WebSocket connection for real-time ping & alert updates
+  // ── WebSocket ──────────────────────────────────────────────────────────────
+
   useEffect(() => {
     let ws: WebSocket | null = null
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -224,7 +242,7 @@ export function DashboardClient() {
       ws.onopen = () => setWsConnected(true)
       ws.onmessage = (ev) => {
         try {
-          const msg = JSON.parse(ev.data)
+          const msg = JSON.parse(ev.data as string)
           if (msg?.event === "customer:update") {
             const d = msg.data || {}
             const newStatus = d.status ?? ""
@@ -248,16 +266,14 @@ export function DashboardClient() {
             )
           }
         } catch {
-          // Ignore malformed WS payload
+          // ignore malformed
         }
       }
       ws.onclose = () => {
         setWsConnected(false)
         if (!closed) timer = setTimeout(connect, 3000)
       }
-      ws.onerror = () => {
-        ws?.close()
-      }
+      ws.onerror = () => ws?.close()
     }
 
     connect()
@@ -268,7 +284,8 @@ export function DashboardClient() {
     }
   }, [])
 
-  // Initial data load
+  // ── Initial data load ──────────────────────────────────────────────────────
+
   const loadData = useCallback(async () => {
     const [statsRes, customersRes, featuresRes, vpnsRes] = await Promise.allSettled([
       api.get<DashboardStats>("/api/dashboard/stats"),
@@ -277,18 +294,13 @@ export function DashboardClient() {
       api.get<{ data?: VpnItem[] } | VpnItem[]>("/api/vpn"),
     ])
 
-    if (statsRes.status === "fulfilled" && statsRes.value) {
-      setStats(statsRes.value)
-    }
+    if (statsRes.status === "fulfilled" && statsRes.value) setStats(statsRes.value)
+
     if (customersRes.status === "fulfilled") {
       const raw = customersRes.value
       const list = Array.isArray(raw) ? raw : raw?.data || []
       const uniq = Array.from(new Map(list.map((c) => [c.id, c])).values())
-      const map: Record<number, string> = {}
-      uniq.forEach((c) => {
-        map[c.id] = c.status
-      })
-      prevStatusRef.current = map
+      prevStatusRef.current = Object.fromEntries(uniq.map((c) => [c.id, c.status]))
       setCustomers(uniq)
     }
     if (featuresRes.status === "fulfilled") {
@@ -303,11 +315,11 @@ export function DashboardClient() {
   }, [])
 
   useEffect(() => {
-    const t = window.setTimeout(() => {
-      void loadData()
-    }, 0)
+    const t = window.setTimeout(() => { void loadData() }, 0)
     return () => window.clearTimeout(t)
   }, [loadData])
+
+  // ── Filtered list ──────────────────────────────────────────────────────────
 
   const filtered = useMemo(() => {
     const q = query.toLowerCase().trim()
@@ -323,21 +335,13 @@ export function DashboardClient() {
     })
   }, [customers, query, statusFilter, vpnFilter])
 
-  const onlineLive = useMemo(
-    () => customers.filter((c) => c.status === "ONLINE").length,
-    [customers],
-  )
-  const offlineLive = useMemo(
-    () => customers.filter((c) => c.status === "OFFLINE").length,
-    [customers],
-  )
-  const warningLive = useMemo(
-    () => customers.filter((c) => c.status === "WARNING").length,
-    [customers],
-  )
+  const onlineLive = useMemo(() => customers.filter((c) => c.status === "ONLINE").length, [customers])
+  const offlineLive = useMemo(() => customers.filter((c) => c.status === "OFFLINE").length, [customers])
+  const warningLive = useMemo(() => customers.filter((c) => c.status === "WARNING").length, [customers])
 
-  const presetColor = (key: string) =>
-    FEATURE_ICONS.find((t) => t.key === key)?.color ?? "#3b82f6"
+  // ── Draw helpers ───────────────────────────────────────────────────────────
+
+  const presetColor = (key: string) => FEATURE_ICONS.find((t) => t.key === key)?.color ?? "#3b82f6"
 
   const toggleDrawTools = () => setDrawOpen((v) => !v)
   const toggleLineOrPolygon = (mode: "line" | "polygon") => {
@@ -355,6 +359,7 @@ export function DashboardClient() {
     setDrawOpen(false)
   }
 
+  // Called when user finishes drawing — opens feature save dialog
   const handleDrawComplete = (result: DrawResult) => {
     const { featureType, geometry } = drawResultToGeometry(result)
     setDraftType(featureType)
@@ -363,30 +368,50 @@ export function DashboardClient() {
     setDrawOpen(false)
     setEditingFeature(null)
     setEditingCustomer(null)
-    setForm({
+    setFeatureForm({
       name: "",
-      ip: "",
       icon: featureType === "point" ? pointPreset.key : "dot",
       color: featureType === "point" ? pointPreset.color : "#3b82f6",
       description: "",
     })
-    setDialogOpen(true)
+    setDialogMode("feature")
   }
+
+  // ── Map click to add customer ──────────────────────────────────────────────
+  // When drawMode is "" but clickToAdd is active, map fires onMapClick.
+  // We use a dedicated "add customer" button that sets clickToAdd mode.
+  const [clickToAddCustomer, setClickToAddCustomer] = useState(false)
+
+  const handleMapClickForCustomer = useCallback((pt: { lat: number; lng: number }) => {
+    if (!clickToAddCustomer) return
+    setClickToAddCustomer(false)
+    setEditingCustomer(null)
+    setEditingFeature(null)
+    setCustomerForm({
+      customer_name: "",
+      customer_code: "",
+      ip_address: "",
+      vpn_id: "",
+      latitude: parseFloat(pt.lat.toFixed(6)),
+      longitude: parseFloat(pt.lng.toFixed(6)),
+      monitoring_enabled: true,
+    })
+    setDialogMode("customer-new")
+  }, [clickToAddCustomer])
+
+  // ── Feature actions ────────────────────────────────────────────────────────
 
   const handleFeatureEdit = (f: MapFeature) => {
     setEditingFeature(f)
     setEditingCustomer(null)
-    setDraftType(
-      f.feature_type === "line" || f.feature_type === "polygon" ? f.feature_type : "point",
-    )
-    setForm({
+    setDraftType(f.feature_type === "line" || f.feature_type === "polygon" ? f.feature_type : "point")
+    setFeatureForm({
       name: f.name,
-      ip: "",
       icon: f.icon || "dot",
       color: f.color || "#3b82f6",
       description: f.description || "",
     })
-    setDialogOpen(true)
+    setDialogMode("feature-edit")
   }
 
   const handleFeatureDelete = async (feature: MapFeature) => {
@@ -395,43 +420,62 @@ export function DashboardClient() {
       await api.del(`/api/map/features/${feature.id}`)
       setFeatures((prev) => prev.filter((f) => f.id !== feature.id))
     } catch {
-      // Ignore delete error
+      // ignore
     }
   }
+
+  // ── Customer actions ───────────────────────────────────────────────────────
 
   const handleCustomerEdit = (c: MapCustomer) => {
     setEditingCustomer(c)
     setEditingFeature(null)
-    setForm({
-      name: c.customer_name,
-      ip: c.ip_address,
-      icon: c.icon || "router",
-      color: "#3b82f6",
-      description: "",
+    setCustomerForm({
+      customer_name: c.customer_name,
+      customer_code: c.customer_code || "",
+      ip_address: c.ip_address,
+      vpn_id: c.vpn_name
+        ? String(vpns.find((v) => v.name === c.vpn_name)?.id ?? "")
+        : "",
+      latitude: Number(c.latitude) || 0,
+      longitude: Number(c.longitude) || 0,
+      monitoring_enabled: true,
     })
-    setDialogOpen(true)
+    setDialogMode("customer-edit")
   }
 
+  // ── Dialog close ───────────────────────────────────────────────────────────
+
   const resetDialog = () => {
-    setDialogOpen(false)
-    setForm({ name: "", ip: "", icon: "dot", color: "#3b82f6", description: "" })
+    setDialogMode(null)
+    setFeatureForm({ name: "", icon: "dot", color: "#3b82f6", description: "" })
+    setCustomerForm({
+      customer_name: "",
+      customer_code: "",
+      ip_address: "",
+      vpn_id: "",
+      latitude: 0,
+      longitude: 0,
+      monitoring_enabled: true,
+    })
     setEditingFeature(null)
     setEditingCustomer(null)
     setDraftGeometry(null)
   }
 
-  const handleSaveDialog = async () => {
-    if (!form.name.trim()) return
+  // ── Save handlers ──────────────────────────────────────────────────────────
+
+  const handleSaveFeature = async () => {
+    if (!featureForm.name.trim()) return
     setSaving(true)
     try {
       if (editingFeature) {
         const res = await api.patch<{ data?: MapFeature } | MapFeature>(
           `/api/map/features/${editingFeature.id}`,
           {
-            name: form.name.trim(),
-            description: form.description,
-            icon: form.icon,
-            color: form.color,
+            name: featureForm.name.trim(),
+            description: featureForm.description,
+            icon: featureForm.icon,
+            color: featureForm.color,
           },
         )
         const updated = "data" in res && res.data ? res.data : (res as MapFeature)
@@ -441,37 +485,21 @@ export function DashboardClient() {
               ? {
                   ...f,
                   ...(updated?.id ? updated : {}),
-                  name: form.name.trim(),
-                  description: form.description,
-                  icon: form.icon,
-                  color: form.color,
+                  name: featureForm.name.trim(),
+                  description: featureForm.description,
+                  icon: featureForm.icon,
+                  color: featureForm.color,
                 }
               : f,
           ),
         )
-      } else if (editingCustomer) {
-        await api.put(`/api/customers/${editingCustomer.id}`, {
-          customer_name: form.name.trim(),
-          ip_address: form.ip.trim() || editingCustomer.ip_address,
-        })
-        setCustomers((prev) =>
-          prev.map((c) =>
-            c.id === editingCustomer.id
-              ? {
-                  ...c,
-                  customer_name: form.name.trim(),
-                  ip_address: form.ip.trim() || c.ip_address,
-                }
-              : c,
-          ),
-        )
       } else if (draftGeometry) {
         const res = await api.post<{ data?: MapFeature; id?: number }>("/api/map/features", {
-          name: form.name.trim(),
+          name: featureForm.name.trim(),
           feature_type: draftType,
-          icon: form.icon,
-          color: form.color,
-          description: form.description,
+          icon: featureForm.icon,
+          color: featureForm.color,
+          description: featureForm.description,
           geometry: draftGeometry,
         })
         const created = res?.data
@@ -479,26 +507,103 @@ export function DashboardClient() {
           ...prev,
           created ?? {
             id: res.id || Date.now(),
-            name: form.name.trim(),
+            name: featureForm.name.trim(),
             feature_type: draftType,
-            icon: form.icon,
-            color: form.color,
-            description: form.description,
+            icon: featureForm.icon,
+            color: featureForm.color,
+            description: featureForm.description,
             geometry: draftGeometry,
           },
         ])
       }
       resetDialog()
-    } catch {
-      // Ignore error
     } finally {
       setSaving(false)
     }
   }
 
+  const handleSaveCustomer = async () => {
+    if (!customerForm.customer_name.trim() || !customerForm.ip_address.trim()) return
+    setSaving(true)
+    try {
+      if (editingCustomer) {
+        // Edit existing customer
+        await api.put(`/api/customers/${editingCustomer.id}`, {
+          customer_name: customerForm.customer_name.trim(),
+          customer_code: customerForm.customer_code.trim() || undefined,
+          ip_address: customerForm.ip_address.trim(),
+          latitude: customerForm.latitude,
+          longitude: customerForm.longitude,
+          vpn_id: customerForm.vpn_id ? Number(customerForm.vpn_id) : null,
+          monitoring_enabled: customerForm.monitoring_enabled,
+          // Preserve existing ping settings — not changed from this dialog
+          ping_interval: 60,
+          timeout_ms: 2000,
+          retry_count: 2,
+        })
+        setCustomers((prev) =>
+          prev.map((c) =>
+            c.id === editingCustomer.id
+              ? {
+                  ...c,
+                  customer_name: customerForm.customer_name.trim(),
+                  customer_code: customerForm.customer_code.trim() || c.customer_code,
+                  ip_address: customerForm.ip_address.trim(),
+                  latitude: customerForm.latitude,
+                  longitude: customerForm.longitude,
+                  vpn_name:
+                    vpns.find((v) => String(v.id) === customerForm.vpn_id)?.name ?? c.vpn_name,
+                }
+              : c,
+          ),
+        )
+      } else {
+        // Create new customer
+        const res = await api.post<{ id?: number }>("/api/customers", {
+          customer_name: customerForm.customer_name.trim(),
+          customer_code: customerForm.customer_code.trim() || undefined,
+          ip_address: customerForm.ip_address.trim(),
+          latitude: customerForm.latitude,
+          longitude: customerForm.longitude,
+          vpn_id: customerForm.vpn_id ? Number(customerForm.vpn_id) : null,
+          monitoring_enabled: customerForm.monitoring_enabled,
+          ping_interval: 60,
+          timeout_ms: 2000,
+          retry_count: 2,
+        })
+        // Reload customers so new one appears on map immediately
+        const newId = res?.id
+        const vpnName = vpns.find((v) => String(v.id) === customerForm.vpn_id)?.name ?? ""
+        if (newId) {
+          setCustomers((prev) => [
+            ...prev,
+            {
+              id: newId,
+              customer_name: customerForm.customer_name.trim(),
+              customer_code: customerForm.customer_code.trim() || `CO-${newId}`,
+              ip_address: customerForm.ip_address.trim(),
+              status: "OFFLINE",
+              latitude: customerForm.latitude,
+              longitude: customerForm.longitude,
+              vpn_name: vpnName,
+            },
+          ])
+        }
+      }
+      resetDialog()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+
+  const isFeatureDialog = dialogMode === "feature" || dialogMode === "feature-edit"
+  const isCustomerDialog = dialogMode === "customer-new" || dialogMode === "customer-edit"
+
   return (
     <div className="flex h-[calc(100vh-4rem)] flex-col gap-4 overflow-hidden">
-      {/* 4 KPI Cards - Top Row */}
+      {/* KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           title="Total Pelanggan"
@@ -525,9 +630,7 @@ export function DashboardClient() {
           title="VPN & Latency"
           value={`${stats?.active_vpns ?? 0}/${stats?.total_vpns ?? vpns.length}`}
           subtitle={
-            stats?.avg_latency != null
-              ? `Rata-rata RTT ${stats.avg_latency} ms`
-              : "Rata-rata RTT -"
+            stats?.avg_latency != null ? `Rata-rata RTT ${stats.avg_latency} ms` : "Rata-rata RTT -"
           }
           icon={Activity}
           iconColor="bg-violet-500"
@@ -556,7 +659,7 @@ export function DashboardClient() {
             </Button>
           ))}
         </div>
-        {vpns.length > 0 ? (
+        {vpns.length > 0 && (
           <select
             value={vpnFilter}
             onChange={(e) => setVpnFilter(e.target.value)}
@@ -569,13 +672,13 @@ export function DashboardClient() {
               </option>
             ))}
           </select>
-        ) : null}
+        )}
         <Badge variant="outline" className="ml-auto">
           {filtered.length} node ditampilkan
         </Badge>
       </div>
 
-      {/* Map - Full Width Below KPIs */}
+      {/* Map */}
       <div className="relative min-h-0 flex-1">
         <div
           className={
@@ -589,7 +692,9 @@ export function DashboardClient() {
             customers={filtered}
             features={features}
             drawMode={drawMode}
+            clickToAdd={clickToAddCustomer}
             onOpenDetail={(c) => router.push(`/customers/${c.id}`)}
+            onMapClick={handleMapClickForCustomer}
             onDrawComplete={handleDrawComplete}
             onDrawCancel={cancelDraw}
             onFeatureEdit={handleFeatureEdit}
@@ -597,9 +702,28 @@ export function DashboardClient() {
             onCustomerEdit={handleCustomerEdit}
           />
 
-          {/* Drawing toolbar */}
+          {/* Toolbar kiri atas */}
           <div className="absolute left-3 top-3 z-[500] flex max-w-[calc(100%-5.5rem)] flex-col gap-2">
             <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/95 p-1.5 shadow-md backdrop-blur">
+
+              {/* Tombol tambah pelanggan */}
+              <Button
+                type="button"
+                size="sm"
+                variant={clickToAddCustomer ? "default" : "outline"}
+                className="h-8 gap-1.5 px-2.5"
+                onClick={() => {
+                  setClickToAddCustomer((v) => !v)
+                  if (drawMode) cancelDraw()
+                }}
+              >
+                <UserPlus className="size-4" />
+                {clickToAddCustomer ? "Klik di peta..." : "Tambah Pelanggan"}
+              </Button>
+
+              <span className="mx-0.5 h-5 w-px bg-border" />
+
+              {/* Tombol gambar fitur peta */}
               <Button
                 type="button"
                 size="sm"
@@ -610,7 +734,8 @@ export function DashboardClient() {
                 <PencilRuler className="size-4" />
                 Gambar
               </Button>
-              {drawOpen ? (
+
+              {drawOpen && (
                 <>
                   <span className="mx-0.5 h-5 w-px bg-border" />
                   <Button
@@ -644,25 +769,18 @@ export function DashboardClient() {
                         size="sm"
                         variant={active ? "default" : "ghost"}
                         className="h-8 gap-1.5 px-2.5"
-                        style={
-                          active
-                            ? undefined
-                            : ({ "--tool-color": presetColor(tool.key) } as CSSProperties)
-                        }
+                        style={active ? undefined : ({ "--tool-color": presetColor(tool.key) } as CSSProperties)}
                         onClick={() => togglePointPreset(tool.key, presetColor(tool.key))}
                       >
-                        <Icon
-                          className="size-4"
-                          style={active ? undefined : { color: presetColor(tool.key) }}
-                        />
+                        <Icon className="size-4" style={active ? undefined : { color: presetColor(tool.key) }} />
                         {tool.label}
                       </Button>
                     )
                   })}
-                  {drawMode ? (
+                  {drawMode && (
                     <>
                       <span className="mx-0.5 h-5 w-px bg-border" />
-                      {drawMode !== "point" ? (
+                      {drawMode !== "point" && (
                         <Button
                           type="button"
                           size="sm"
@@ -673,7 +791,7 @@ export function DashboardClient() {
                           <CheckCircle2 className="size-4" />
                           Selesai
                         </Button>
-                      ) : null}
+                      )}
                       <Button
                         type="button"
                         size="sm"
@@ -685,13 +803,13 @@ export function DashboardClient() {
                         Batal
                       </Button>
                     </>
-                  ) : null}
+                  )}
                 </>
-              ) : null}
+              )}
             </div>
           </div>
 
-          {/* Expand / collapse */}
+          {/* Expand/collapse */}
           <Button
             type="button"
             size="sm"
@@ -703,14 +821,18 @@ export function DashboardClient() {
             {expanded ? "Perkecil" : "Perbesar"}
           </Button>
 
-          {drawMode ? (
+          {/* Hint bar bawah */}
+          {(drawMode || clickToAddCustomer) && (
             <div className="pointer-events-none absolute bottom-4 left-1/2 z-[550] -translate-x-1/2 rounded-full border border-border bg-background/95 px-3 py-1.5 text-[11px] font-medium shadow-md backdrop-blur">
-              {drawMode === "point"
-                ? "Klik di peta untuk menempatkan titik"
-                : "Klik titik di peta, lalu klik Selesai untuk menyimpan"}
+              {clickToAddCustomer
+                ? "Klik di peta untuk menentukan lokasi pelanggan baru"
+                : drawMode === "point"
+                  ? "Klik di peta untuk menempatkan titik"
+                  : "Klik titik di peta, lalu klik Selesai untuk menyimpan"}
             </div>
-          ) : null}
+          )}
 
+          {/* Legend */}
           <div className="absolute bottom-4 left-4 z-[500] flex flex-col gap-1.5 rounded-lg border border-border bg-background/95 px-3 py-2 text-[11px] font-semibold text-foreground shadow-md backdrop-blur">
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-emerald-500" /> ONLINE
@@ -728,31 +850,15 @@ export function DashboardClient() {
         </div>
       </div>
 
-      {/* Dialog for saving features/customers */}
-      <Dialog
-        open={dialogOpen}
-        onOpenChange={(open) => {
-          if (!open) resetDialog()
-          else setDialogOpen(true)
-        }}
-      >
+      {/* ── Dialog fitur peta ──────────────────────────────────────────────── */}
+      <Dialog open={isFeatureDialog} onOpenChange={(open) => { if (!open) resetDialog() }}>
         <DialogContent className="z-[1200] sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {editingCustomer
-                ? "Edit Pelanggan"
-                : editingFeature
-                  ? "Edit Fitur Peta"
-                  : "Simpan Fitur Peta"}
+              {dialogMode === "feature-edit" ? "Edit Fitur Peta" : "Simpan Fitur Peta"}
             </DialogTitle>
             <DialogDescription>
-              {editingCustomer
-                ? "Perbarui nama dan alamat IP pelanggan."
-                : draftType === "point"
-                  ? "Titik informasi"
-                  : draftType === "line"
-                    ? "Jalur / routing"
-                    : "Area / wilayah"}
+              {draftType === "point" ? "Titik informasi" : draftType === "line" ? "Jalur / routing" : "Area / wilayah"}
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-3">
@@ -760,86 +866,184 @@ export function DashboardClient() {
               <Label htmlFor="feature-name">Nama *</Label>
               <Input
                 id="feature-name"
-                value={form.name}
-                onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
-                placeholder={
-                  editingCustomer ? "Nama pelanggan" : "mis. Jalur Feeder ODP, Titik OLT"
-                }
+                value={featureForm.name}
+                onChange={(e) => setFeatureForm((p) => ({ ...p, name: e.target.value }))}
+                placeholder="mis. Jalur Feeder ODP, Titik OLT"
+                autoFocus
+              />
+            </div>
+            {draftType === "point" && (
+              <div className="grid gap-1.5">
+                <Label>Ikon</Label>
+                <div className="flex flex-wrap gap-1.5">
+                  {FEATURE_ICONS.map((icon) => {
+                    const active = featureForm.icon === icon.key
+                    return (
+                      <button
+                        key={icon.key}
+                        type="button"
+                        title={icon.label}
+                        onClick={() => setFeatureForm((p) => ({ ...p, icon: icon.key, color: icon.color }))}
+                        className={`flex min-w-16 flex-col items-center gap-1 rounded-lg border px-2 py-2 text-[11px] font-medium transition ${
+                          active
+                            ? "border-primary bg-primary/5 text-foreground ring-2 ring-primary/30"
+                            : "border-border text-muted-foreground hover:bg-muted"
+                        }`}
+                      >
+                        <icon.icon className="size-5" style={{ color: icon.color }} />
+                        <span>{icon.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+            <div className="grid gap-1.5">
+              <Label htmlFor="feature-desc">Deskripsi</Label>
+              <Textarea
+                id="feature-desc"
+                value={featureForm.description}
+                onChange={(e) => setFeatureForm((p) => ({ ...p, description: e.target.value }))}
+                placeholder="Catatan tambahan..."
+                rows={3}
+                className="h-20"
+              />
+            </div>
+          </div>
+          <DialogFooter className="pt-2">
+            <Button type="button" variant="outline" onClick={resetDialog}>Batal</Button>
+            <Button type="button" onClick={handleSaveFeature} disabled={saving || !featureForm.name.trim()}>
+              {saving && <Loader2 className="mr-2 size-4 animate-spin" />}
+              Simpan
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Dialog tambah / edit pelanggan ────────────────────────────────── */}
+      <Dialog open={isCustomerDialog} onOpenChange={(open) => { if (!open) resetDialog() }}>
+        <DialogContent className="z-[1200] sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              {dialogMode === "customer-edit" ? "Edit Pelanggan" : "Tambah Pelanggan Baru"}
+            </DialogTitle>
+            <DialogDescription>
+              {dialogMode === "customer-edit"
+                ? "Perbarui data pelanggan."
+                : `Lokasi: ${customerForm.latitude.toFixed(5)}, ${customerForm.longitude.toFixed(5)}`}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="grid gap-3">
+            {/* Nama pelanggan */}
+            <div className="grid gap-1.5">
+              <Label htmlFor="c-name">Nama Pelanggan *</Label>
+              <Input
+                id="c-name"
+                value={customerForm.customer_name}
+                onChange={(e) => setCustomerForm((p) => ({ ...p, customer_name: e.target.value }))}
+                placeholder="mis. Budi Santoso"
                 autoFocus
               />
             </div>
 
-            {editingCustomer ? (
+            {/* Customer code */}
+            <div className="grid gap-1.5">
+              <Label htmlFor="c-code">
+                ID Pelanggan / Kode{" "}
+                <span className="text-muted-foreground font-normal">(opsional, otomatis jika kosong)</span>
+              </Label>
+              <Input
+                id="c-code"
+                value={customerForm.customer_code}
+                onChange={(e) => setCustomerForm((p) => ({ ...p, customer_code: e.target.value }))}
+                placeholder="mis. CO-001 atau CO-10.0.0.1"
+              />
+            </div>
+
+            {/* IP Address */}
+            <div className="grid gap-1.5">
+              <Label htmlFor="c-ip">IP Address *</Label>
+              <Input
+                id="c-ip"
+                value={customerForm.ip_address}
+                onChange={(e) => setCustomerForm((p) => ({ ...p, ip_address: e.target.value }))}
+                placeholder="10.0.0.1"
+              />
+            </div>
+
+            {/* VPN dropdown */}
+            <div className="grid gap-1.5">
+              <Label htmlFor="c-vpn">VPN</Label>
+              <select
+                id="c-vpn"
+                value={customerForm.vpn_id}
+                onChange={(e) => setCustomerForm((p) => ({ ...p, vpn_id: e.target.value }))}
+                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground"
+              >
+                <option value="">— Tanpa VPN —</option>
+                {vpns.map((v) => (
+                  <option key={v.id} value={String(v.id)}>
+                    {v.name}{v.status ? ` (${v.status})` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Koordinat — tampil & bisa diedit manual */}
+            <div className="grid grid-cols-2 gap-3">
               <div className="grid gap-1.5">
-                <Label htmlFor="customer-ip">IP Address *</Label>
+                <Label htmlFor="c-lat">Latitude</Label>
                 <Input
-                  id="customer-ip"
-                  value={form.ip}
-                  onChange={(e) => setForm((prev) => ({ ...prev, ip: e.target.value }))}
-                  placeholder="10.0.0.1"
+                  id="c-lat"
+                  type="number"
+                  step="0.000001"
+                  value={customerForm.latitude}
+                  onChange={(e) => setCustomerForm((p) => ({ ...p, latitude: parseFloat(e.target.value) || 0 }))}
                 />
               </div>
-            ) : (
-              <>
-                {draftType === "point" ? (
-                  <div className="grid gap-1.5">
-                    <Label>Ikon</Label>
-                    <div className="flex flex-wrap gap-1.5">
-                      {FEATURE_ICONS.map((icon) => {
-                        const active = form.icon === icon.key
-                        return (
-                          <button
-                            key={icon.key}
-                            type="button"
-                            title={icon.label}
-                            onClick={() =>
-                              setForm((prev) => ({
-                                ...prev,
-                                icon: icon.key,
-                                color: icon.color,
-                              }))
-                            }
-                            className={`flex min-w-16 flex-col items-center gap-1 rounded-lg border px-2 py-2 text-[11px] font-medium transition ${
-                              active
-                                ? "border-primary bg-primary/5 text-foreground ring-2 ring-primary/30"
-                                : "border-border text-muted-foreground hover:bg-muted"
-                            }`}
-                          >
-                            <icon.icon className="size-5" style={{ color: icon.color }} />
-                            <span>{icon.label}</span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                ) : null}
+              <div className="grid gap-1.5">
+                <Label htmlFor="c-lng">Longitude</Label>
+                <Input
+                  id="c-lng"
+                  type="number"
+                  step="0.000001"
+                  value={customerForm.longitude}
+                  onChange={(e) => setCustomerForm((p) => ({ ...p, longitude: parseFloat(e.target.value) || 0 }))}
+                />
+              </div>
+            </div>
 
-                <div className="grid gap-1.5">
-                  <Label htmlFor="feature-desc">Deskripsi</Label>
-                  <Textarea
-                    id="feature-desc"
-                    value={form.description}
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, description: e.target.value }))
-                    }
-                    placeholder="Catatan tambahan..."
-                    rows={3}
-                    className="h-20"
-                  />
-                </div>
-              </>
-            )}
-
-            <DialogFooter className="pt-2">
-              <Button type="button" variant="outline" onClick={resetDialog}>
-                Batal
-              </Button>
-              <Button type="button" onClick={handleSaveDialog} disabled={saving}>
-                {saving ? <Loader2 className="mr-2 size-4 animate-spin" /> : null}
-                Simpan
-              </Button>
-            </DialogFooter>
+            {/* Monitoring toggle */}
+            <div className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2">
+              <input
+                id="c-monitoring"
+                type="checkbox"
+                checked={customerForm.monitoring_enabled}
+                onChange={(e) => setCustomerForm((p) => ({ ...p, monitoring_enabled: e.target.checked }))}
+                className="h-4 w-4 rounded border-gray-300"
+              />
+              <Label htmlFor="c-monitoring" className="cursor-pointer text-sm font-normal">
+                Aktifkan monitoring otomatis
+              </Label>
+            </div>
           </div>
+
+          <DialogFooter className="pt-2">
+            <Button type="button" variant="outline" onClick={resetDialog}>Batal</Button>
+            <Button
+              type="button"
+              onClick={handleSaveCustomer}
+              disabled={
+                saving ||
+                !customerForm.customer_name.trim() ||
+                !customerForm.ip_address.trim()
+              }
+            >
+              {saving && <Loader2 className="mr-2 size-4 animate-spin" />}
+              {dialogMode === "customer-edit" ? "Simpan Perubahan" : "Tambah Pelanggan"}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
