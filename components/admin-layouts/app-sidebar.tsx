@@ -19,19 +19,9 @@ import { api, getCurrentUser } from "@/lib/monitoring-api"
 
 const teams = [
   {
-    name: "Nexora NOC",
+    name: "JERNIHNET",
     logo: <RadioTowerIcon className="size-4" />,
     plan: "ISP Monitoring",
-  },
-  {
-    name: "VPN Tunnels",
-    logo: <NetworkIcon className="size-4" />,
-    plan: "Infrastructure",
-  },
-  {
-    name: "Ping Engine",
-    logo: <ActivityIcon className="size-4" />,
-    plan: "Real-time",
   },
 ]
 
