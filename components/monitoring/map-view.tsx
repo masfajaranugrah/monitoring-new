@@ -53,7 +53,7 @@ export type MapFeature = {
   updated_at?: string;
 };
 
-export type DrawMode = "line" | "polygon" | "point" | "";
+export type DrawMode = "line" | "polygon" | "point" | "odp" | "cable" | "";
 
 export type DrawResult =
   | { type: "point"; latlng: { lat: number; lng: number } }
@@ -98,6 +98,7 @@ type Props = {
   onFeatureMoveRequest?: (feature: MapFeature) => void;
   onMoveCancel?: () => void;
   clickToAdd?: boolean;
+  onCableToggle?: (feature: MapFeature, status: "connected" | "broken") => void;
 };
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -153,9 +154,9 @@ function customerMarkerIcon(c: MapCustomer) {
   return L.divIcon({
     className: "fm-icon-wrap",
     html,
-    iconSize: [30, 30],
-    iconAnchor: [15, 15],
-    popupAnchor: [0, -16],
+    iconSize: [20, 20],
+    iconAnchor: [10, 10],
+    popupAnchor: [0, -14],
   });
 }
 
@@ -163,13 +164,16 @@ function customerMarkerIcon(c: MapCustomer) {
 function featureDivIcon(f: MapFeature) {
   const color = f.color || "#3b82f6";
   const isDot = !f.icon || f.icon === "dot";
-  const html = `<div class="fm-icon${isDot ? " fm-icon--dot" : ""}" style="--fm-color:${color}">${featureIconSvg(f.icon)}</div>`;
+  // jb / odp / router / wifi / titik = 16px (pelanggan 20px)
+  const size = 16;
+  const anchor = size / 2;
+  const html = `<div class="fm-icon${isDot ? " fm-icon--dot" : ""}" style="--fm-color:${color};width:${size}px;height:${size}px">${featureIconSvg(f.icon)}</div>`;
   return L.divIcon({
     className: "fm-icon-wrap",
     html,
-    iconSize: [30, 30],
-    iconAnchor: [15, 15],
-    popupAnchor: [0, -16],
+    iconSize: [size, size],
+    iconAnchor: [anchor, anchor],
+    popupAnchor: [0, -anchor - 4],
   });
 }
 
@@ -218,6 +222,18 @@ function featurePopupHtml(f: MapFeature) {
     f.properties && typeof f.properties === "object" && !Array.isArray(f.properties)
       ? (f.properties as Record<string, unknown>)
       : {};
+  
+  // Detect cable feature
+  const isCable = f.feature_type === "line" && props.type === "cable";
+  const cableStatus = (props.status as string) || "connected";
+  const cableCode = (props.cable_code as string) || f.name;
+  
+  // Detect ODP feature
+  const isODP = f.feature_type === "point" && props.type === "odp";
+  const odpCode = (props.odp_code as string) || f.name;
+  const capacity = typeof props.capacity === "number" ? props.capacity : 16;
+  const portUsed = typeof props.port_used === "number" ? props.port_used : 0;
+
   const ip = typeof props.ip === "string" ? props.ip.trim() : "";
   const ipRow = ip
     ? `<div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#334155;margin-bottom:8px">
@@ -227,7 +243,7 @@ function featurePopupHtml(f: MapFeature) {
     : "";
   const length = geometryLengthMeters(f.geometry);
   const lengthRow =
-    length != null
+    length != null && !isCable
       ? `<div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#334155;margin-bottom:8px">
           <span style="color:#64748b">Panjang</span>
           <b style="font-size:12px;color:${color}">${formatDistance(length)}</b>
@@ -236,16 +252,45 @@ function featurePopupHtml(f: MapFeature) {
   const desc = f.description
     ? `<div style="font-size:11px;color:#64748b;margin-bottom:8px">${escapeHtml(f.description)}</div>`
     : "";
-  const moveBtn = isPointFeature(f)
+  
+  // Cable status row
+  const cableStatusRow = isCable
+    ? `<div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#334155;margin-bottom:8px">
+        <span style="color:#64748b">Status Kabel</span>
+        <b style="font-size:12px;color:${cableStatus === 'broken' ? '#ef4444' : '#22c55e'}">${cableStatus === 'broken' ? 'PUTUS (MERAH)' : 'TERHUBUNG (HIJAU)'}</b>
+      </div>`
+    : "";
+  
+  // ODP info row
+  const odpInfoRow = isODP
+    ? `<div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#334155;margin-bottom:8px">
+        <span style="color:#64748b">Kapasitas</span>
+        <b style="font-size:12px;color:${color}">${portUsed} / ${capacity} port</b>
+      </div>`
+    : "";
+
+  const moveBtn = isPointFeature(f) && !isODP
     ? `<button type="button" data-feature-move="${f.id}" style="font-size:11px;padding:4px 8px;border:1px solid #fde68a;border-radius:6px;background:#fffbeb;color:#b45309;cursor:pointer">Pindah</button>`
     : "";
-  return `<div style="font-family:Inter,system-ui,sans-serif;min-width:180px">
+  
+  // Cable toggle buttons
+  const cableToggleBtns = isCable
+    ? `<div style="display:flex;gap:4px;margin-bottom:6px">
+        <button type="button" data-cable-toggle="${f.id}" data-status="connected" style="font-size:11px;padding:4px 8px;border:1px solid #bbf7d0;border-radius:6px;background:#f0fdf4;color:#166534;cursor:pointer${cableStatus === 'connected' ? ';font-weight:600' : ''}">Sambungkan</button>
+        <button type="button" data-cable-toggle="${f.id}" data-status="broken" style="font-size:11px;padding:4px 8px;border:1px solid #fecaca;border-radius:6px;background:#fef2f2;color:#dc2626;cursor:pointer${cableStatus === 'broken' ? ';font-weight:600' : ''}">Putuskan</button>
+      </div>`
+    : "";
+
+  return `<div style="font-family:Inter,system-ui,sans-serif;min-width:200px">
     <div style="display:flex;align-items:center;gap:7px;margin-bottom:2px">
       <span style="display:inline-block;width:10px;height:10px;border-radius:999px;background:${color}"></span>
       <b style="font-size:13px">${escapeHtml(f.name || label)}</b>
     </div>
-    <div style="font-size:11px;color:#64748b;margin-bottom:${length != null || ip ? "4" : "8"}px">${label}</div>
-    ${ipRow}${lengthRow}${desc}
+    <div style="font-size:11px;color:#64748b;margin-bottom:${isCable || isODP || length != null || ip ? "4" : "8"}px">${isCable ? "Kabel Fiber" : isODP ? "ODP / Junction Box" : label}</div>
+    ${isCable ? `<div style="font-size:11px;font-family:ui-monospace,monospace;color:#64748b;margin-bottom:4px">Kode: ${escapeHtml(cableCode)}</div>` : ""}
+    ${isODP ? `<div style="font-size:11px;font-family:ui-monospace,monospace;color:#64748b;margin-bottom:4px">Kode ODP: ${escapeHtml(odpCode)}</div>` : ""}
+    ${ipRow}${lengthRow}${cableStatusRow}${odpInfoRow}${desc}
+    ${cableToggleBtns}
     <div style="display:flex;gap:6px;flex-wrap:wrap">
       <button type="button" data-feature-edit="${f.id}" style="font-size:11px;padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;background:#fff;cursor:pointer">Edit</button>
       ${moveBtn}
@@ -277,6 +322,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     onFeatureMoveRequest,
     onMoveCancel,
     clickToAdd,
+    onCableToggle,
   },
   ref,
 ) {
@@ -332,6 +378,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   const onCustomerMoveRequestRef = useRef(onCustomerMoveRequest);
   const onFeatureMoveRequestRef = useRef(onFeatureMoveRequest);
   const onMoveCancelRef = useRef(onMoveCancel);
+  const onCableToggleRef = useRef<Props["onCableToggle"]>(null);
 
   // Keep refs in sync without re-creating effects
   onMapClickRef.current = onMapClick;
@@ -347,6 +394,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   onCustomerMoveRequestRef.current = onCustomerMoveRequest;
   onFeatureMoveRequestRef.current = onFeatureMoveRequest;
   onMoveCancelRef.current = onMoveCancel;
+  onCableToggleRef.current = onCableToggle ?? null;
   clickToAddRef.current = Boolean(clickToAdd);
   moveModeRef.current = Boolean(moveMode);
   movingTargetRef.current = movingTarget ?? null;
@@ -418,7 +466,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       const last = distinct[distinct.length - 1];
       if (!last || last.lat !== v.lat || last.lng !== v.lng) distinct.push(v);
     }
-    if (mode === "line" && distinct.length >= 2) {
+    if ((mode === "line" || mode === "cable") && distinct.length >= 2) {
       onDrawCompleteRef.current?.({ type: "line", latlngs: distinct.map((p) => ({ lat: p.lat, lng: p.lng })) });
     } else if (mode === "polygon" && distinct.length >= 3) {
       onDrawCompleteRef.current?.({ type: "polygon", latlngs: distinct.map((p) => ({ lat: p.lat, lng: p.lng })) });
@@ -542,15 +590,18 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     }).setView([-6.9, 110.7], 10);
 
     L.control.zoom({ position: "bottomright" }).addTo(map);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      attribution: "&copy; OpenStreetMap",
-      maxZoom: 20,
-      // Limit concurrent tile requests to avoid saturating the browser
-      maxNativeZoom: 19,
-      updateWhenIdle: true,
-      updateWhenZooming: false,
-      keepBuffer: 2,
-    }).addTo(map);
+    // Satellite imagery (Esri World Imagery) — tampilan rumah/bangunan kelihatan jelas
+    const baseMapLayer = L.tileLayer(
+      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      {
+        attribution: "&copy; Esri World Imagery",
+        maxZoom: 20,
+        maxNativeZoom: 19,
+        updateWhenIdle: true,
+        updateWhenZooming: false,
+        keepBuffer: 2,
+      },
+    ).addTo(map);
 
     const syncZoomClass = () => {
       containerRef.current?.classList.toggle("fm-zoom-low", map.getZoom() < 13);
@@ -569,6 +620,27 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       const mode = drawModeRef.current;
       if (mode === "point") {
         onDrawCompleteRef.current?.({ type: "point", latlng: { lat: e.latlng.lat, lng: e.latlng.lng } });
+        return;
+      }
+      if (mode === "odp") {
+        // ODP mode: single click to place ODP point
+        onDrawCompleteRef.current?.({ type: "point", latlng: { lat: e.latlng.lat, lng: e.latlng.lng } });
+        return;
+      }
+      if (mode === "cable") {
+        // Cable mode: two-click workflow - click ODP first, then click target
+        const verts = [...drawVertsRef.current, e.latlng];
+        drawVertsRef.current = verts;
+        renderDrawPreview();
+        if (verts.length >= 2) {
+          onDrawCompleteRef.current?.({ type: "line", latlngs: verts.map((p) => ({ lat: p.lat, lng: p.lng })) });
+        } else {
+          onDrawProgressRef.current?.({
+            mode: "line",
+            points: verts.length,
+            lengthMeters: pathLengthMeters(verts.map((p) => ({ lat: p.lat, lng: p.lng }))),
+          });
+        }
         return;
       }
       if (mode === "line" || mode === "polygon") {
@@ -604,7 +676,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
     const handleDblClick = (e: L.LeafletMouseEvent) => {
       const mode = drawModeRef.current;
-      if (mode === "line" || mode === "polygon") {
+      if (mode === "line" || mode === "polygon" || mode === "cable") {
         e.originalEvent?.preventDefault?.();
         finishDraw();
       }
@@ -612,7 +684,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
     const handleContextMenu = (e: L.LeafletMouseEvent) => {
       const mode = drawModeRef.current;
-      if (mode === "line" || mode === "polygon") {
+      if (mode === "line" || mode === "polygon" || mode === "cable") {
         e.originalEvent?.preventDefault?.();
         finishDraw();
       }
@@ -620,7 +692,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
     const handleMouseMove = (e: L.LeafletMouseEvent) => {
       const mode = drawModeRef.current;
-      if ((mode !== "line" && mode !== "polygon") || !drawVertsRef.current.length) return;
+      if ((mode !== "line" && mode !== "polygon" && mode !== "cable") || !drawVertsRef.current.length) return;
       renderDrawPreview(e.latlng);
     };
 
@@ -692,6 +764,16 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         const id = Number(delFeatBtn.getAttribute("data-feature-delete"));
         const f = featureByIdRef.current.get(id);
         if (f) onFeatureDeleteRef.current?.(f);
+      }
+      const cableToggleBtn = target.closest("[data-cable-toggle]") as HTMLElement | null;
+      if (cableToggleBtn) {
+        const id = Number(cableToggleBtn.getAttribute("data-cable-toggle"));
+        const status = cableToggleBtn.getAttribute("data-status") as "connected" | "broken" | null;
+        const f = featureByIdRef.current.get(id);
+        if (f && status && onCableToggleRef.current) {
+          onCableToggleRef.current(f, status);
+        }
+        return;
       }
     };
     popupPane.addEventListener("click", handlePopupClick);
@@ -926,28 +1008,58 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         continue;
       }
 
-      const geoLayer = L.geoJSON(f.geometry as unknown as GeoJSON.GeoJsonObject, {
-        style: {
+      // Detect cable feature: line with properties.type === "cable"
+      const props = (f.properties as Record<string, unknown>) || {};
+      const isCable = f.feature_type === "line" && props.type === "cable";
+      const cableStatus = (props.status as string) || "connected";
+
+      // Cable styling: green solid = connected, red dashed = broken
+      let lineStyle: L.PathOptions;
+      if (isCable) {
+        if (cableStatus === "broken") {
+          lineStyle = {
+            color: "#ef4444",     // merah
+            weight: 3,
+            opacity: 0.95,
+            dashArray: "8 6",     // putus-putus
+            lineCap: "round",
+          };
+        } else {
+          lineStyle = {
+            color: "#22c55e",     // hijau
+            weight: 2.5,
+            opacity: 0.9,
+            lineCap: "round",
+          };
+        }
+      } else {
+        lineStyle = {
           color: f.color || "#3b82f6",
           weight: 2.5,
           opacity: 0.9,
           fillColor: f.color || "#3b82f6",
           fillOpacity: 0.12,
-        },
+        };
+      }
+
+      const geoLayer = L.geoJSON(f.geometry as unknown as GeoJSON.GeoJsonObject, {
+        style: lineStyle,
       });
       geoLayer.eachLayer((l) => {
         l.bindPopup(() => featurePopupHtml(featureByIdRef.current.get(f.id) ?? f));
       });
 
-      // Distance label on line midpoint
-      const length = geometryLengthMeters(f.geometry);
-      const mid = lineMidpoint(f.geometry);
-      if (length != null && mid) {
-        layer.addLayer(
-          L.tooltip({ permanent: true, direction: "center", className: "fm-length-label" })
-            .setLatLng([mid.lat, mid.lng])
-            .setContent(formatDistance(length)),
-        );
+      // Distance label on line midpoint (only for non-cable lines, cables show status in popup)
+      if (!isCable) {
+        const length = geometryLengthMeters(f.geometry);
+        const mid = lineMidpoint(f.geometry);
+        if (length != null && mid) {
+          layer.addLayer(
+            L.tooltip({ permanent: true, direction: "center", className: "fm-length-label" })
+              .setLatLng([mid.lat, mid.lng])
+              .setContent(formatDistance(length)),
+          );
+        }
       }
 
       geoLayer.addTo(layer);

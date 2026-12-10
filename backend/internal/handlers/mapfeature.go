@@ -474,6 +474,60 @@ func BulkImportMapFeatures(c *gin.Context) {
 			props = json.RawMessage(`{}`)
 		}
 
+		// Auto-detect ODP & Kabel dari properties KML untuk set icon/color/properties otomatis
+		var kmlProps map[string]interface{}
+		_ = json.Unmarshal(props, &kmlProps)
+
+		// Deteksi ODP: point dengan type=odp atau nama mengandung "ODP"/"odp"
+		isODP := false
+		if ft == "point" {
+			if t, ok := kmlProps["type"].(string); ok && strings.ToLower(t) == "odp" {
+				isODP = true
+			} else if strings.Contains(strings.ToUpper(name), "ODP") {
+				isODP = true
+			}
+		}
+
+		// Deteksi Kabel: line dengan type=cable atau nama mengandung "KABEL"/"CABLE"/"FIBER"
+		isCable := false
+		if ft == "line" {
+			if t, ok := kmlProps["type"].(string); ok && strings.ToLower(t) == "cable" {
+				isCable = true
+			} else if strings.Contains(strings.ToUpper(name), "KABEL") ||
+				strings.Contains(strings.ToUpper(name), "CABLE") ||
+				strings.Contains(strings.ToUpper(name), "FIBER") ||
+				strings.Contains(strings.ToUpper(name), "FO") {
+				isCable = true
+			}
+		}
+
+		// Apply styling otomatis
+		if isODP {
+			icon = "jb"           // junction box icon
+			color = "#8b5cf6"     // violet untuk ODP
+			// Set properties standar ODP
+			odpProps := map[string]interface{}{
+				"type":        "odp",
+				"odp_code":    name,
+				"capacity":    16,
+				"port_used":   0,
+			}
+			if b, err := json.Marshal(odpProps); err == nil {
+				props = json.RawMessage(b)
+			}
+		} else if isCable {
+			color = "#22c55e" // hijau untuk kabel connected (default)
+			// Set properties standar Kabel
+			cableProps := map[string]interface{}{
+				"type":       "cable",
+				"cable_code": name,
+				"status":     "connected", // connected / broken
+			}
+			if b, err := json.Marshal(cableProps); err == nil {
+				props = json.RawMessage(b)
+			}
+		}
+
 		// SAVEPOINT per fitur: jika satu fitur gagal disimpan (mis. geometri tak
 		// didukung DB), fitur itu dilewati & dilaporkan, bukan membatalkan
 		// seluruh file yang berisi ratusan jalur/area.

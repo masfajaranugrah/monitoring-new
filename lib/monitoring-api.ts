@@ -121,5 +121,8 @@ export function wsUrl(path = "") {
   if (process.env.NODE_ENV === "development") {
     return `${proto}//${window.location.hostname}:8080${path}`;
   }
+  // Production: WebSocket tidak bisa diproxy Next.js rewrites.
+  // /api/terminal/ws dan /api/events harus langsung ke backend.
+  // Backend port 8080 diekspos via Nginx dengan location /api/ yang support upgrade.
   return `${proto}//${window.location.host}${path}`;
 }

@@ -249,6 +249,7 @@ export function DashboardClient() {
   const [saving,         setSaving]         = useState(false)
   const [draftGeometry,  setDraftGeometry]  = useState<GeoJSONGeometry | null>(null)
   const [draftType,      setDraftType]      = useState<"point"|"line"|"polygon">("point")
+  const [draftDrawMode,  setDraftDrawMode]  = useState<DrawMode>("")
   const [editingFeature, setEditingFeature] = useState<MapFeature | null>(null)
   const [featureForm,    setFeatureForm]    = useState({ name: "", icon: "dot", color: "#3b82f6", description: "" })
 
@@ -531,6 +532,21 @@ export function DashboardClient() {
     setDrawMode("point")
     setDrawOpen(true)
   }
+  const toggleODP = () => {
+    setClickToAddCustomer(false)
+    setMoveMode(false)
+    setMovingTarget(null)
+    setPointPreset({ key: "jb", color: "#8b5cf6" })
+    setDrawMode("odp")
+    setDrawOpen(true)
+  }
+  const toggleCable = () => {
+    setClickToAddCustomer(false)
+    setMoveMode(false)
+    setMovingTarget(null)
+    setDrawMode((m) => (m === "cable" ? "" : "cable"))
+    setDrawOpen(true)
+  }
   const cancelDraw = () => {
     setDrawMode("")
     setClickToAddCustomer(false)
@@ -543,13 +559,22 @@ export function DashboardClient() {
     const { featureType, geometry } = drawResultToGeometry(result)
     setDraftType(featureType)
     setDraftGeometry(geometry)
+    setDraftDrawMode(drawMode)
     setDrawMode("")
     setDrawOpen(false)
     setEditingFeature(null)
+    // ODP default: JB icon + violet color
+    const defaultIcon = featureType === "point"
+      ? (drawMode === "odp" ? "jb" : pointPreset.key)
+      : "dot"
+    const defaultColor = featureType === "point"
+      ? (drawMode === "odp" ? "#8b5cf6" : pointPreset.color)
+      : (drawMode === "cable" ? "#22c55e" : "#3b82f6")
+
     setFeatureForm({
       name: "",
-      icon:  featureType === "point" ? pointPreset.key   : "dot",
-      color: featureType === "point" ? pointPreset.color : "#3b82f6",
+      icon: defaultIcon,
+      color: defaultColor,
       description: "",
     })
     setFeatureDialogOpen(true)
@@ -560,6 +585,8 @@ export function DashboardClient() {
   const handleFeatureEdit = (f: MapFeature) => {
     setEditingFeature(f)
     setDraftType(f.feature_type === "line" || f.feature_type === "polygon" ? f.feature_type : "point")
+    const props = (f.properties as Record<string, unknown>) || {}
+    setDraftDrawMode(props.type === "odp" ? "odp" : props.type === "cable" ? "cable" : "")
     setFeatureForm({ name: f.name, icon: f.icon || "dot", color: f.color || "#3b82f6", description: f.description || "" })
     setFeatureDialogOpen(true)
   }
@@ -571,6 +598,23 @@ export function DashboardClient() {
       setFeatures((prev) => prev.filter((f) => f.id !== feature.id))
     } catch { /* ignore */ }
   }
+
+  // ── Cable status toggle ────────────────────────────────────────────────────────
+  const handleCableToggle = useCallback(async (feature: MapFeature, status: "connected" | "broken") => {
+    try {
+      const props = (feature.properties as Record<string, unknown>) || {};
+      const updatedProps = { ...props, status };
+      await api.patch(`/api/map/features/${feature.id}`, { properties: updatedProps });
+      // Update local state
+      setFeatures((prev) =>
+        prev.map((f) =>
+          f.id === feature.id ? { ...f, properties: updatedProps } : f
+        )
+      );
+    } catch (e) {
+      console.error("Gagal update status kabel:", e);
+    }
+  }, []);
 
   // Edit pelanggan dari popup peta → ambil data lengkap lalu buka CustomerFormSheet
   const handleCustomerEdit = useCallback(async (c: MapCustomer) => {
@@ -777,7 +821,18 @@ export function DashboardClient() {
     setFeatureDialogOpen(false)
     setEditingFeature(null)
     setDraftGeometry(null)
+    setDraftDrawMode("")
     setFeatureForm({ name: "", icon: "dot", color: "#3b82f6", description: "" })
+  }
+
+  const buildFeatureProperties = (type: "point"|"line"|"polygon", drawMode: DrawMode, name: string): Record<string, unknown> => {
+    if (drawMode === "odp" && type === "point") {
+      return { type: "odp", odp_code: name.trim(), capacity: 16, port_used: 0 }
+    }
+    if (drawMode === "cable" && type === "line") {
+      return { type: "cable", cable_code: name.trim(), status: "connected" }
+    }
+    return {}
   }
 
   const handleSaveFeature = async () => {
@@ -785,19 +840,22 @@ export function DashboardClient() {
     setSaving(true)
     try {
       if (editingFeature) {
+        const props = (editingFeature.properties as Record<string, unknown>) || {}
+        const updatedProps = { ...props, ...buildFeatureProperties(draftType, draftDrawMode, featureForm.name.trim()) }
         const res = await api.patch<{ data?: MapFeature } | MapFeature>(
           `/api/map/features/${editingFeature.id}`,
-          { name: featureForm.name.trim(), description: featureForm.description, icon: featureForm.icon, color: featureForm.color },
+          { name: featureForm.name.trim(), description: featureForm.description, icon: featureForm.icon, color: featureForm.color, properties: updatedProps },
         )
         const updated = "data" in res && res.data ? res.data : (res as MapFeature)
         setFeatures((prev) =>
           prev.map((f) =>
             f.id === editingFeature.id
-              ? { ...f, ...(updated?.id ? updated : {}), name: featureForm.name.trim(), description: featureForm.description, icon: featureForm.icon, color: featureForm.color }
+              ? { ...f, ...(updated?.id ? updated : {}), name: featureForm.name.trim(), description: featureForm.description, icon: featureForm.icon, color: featureForm.color, properties: updatedProps }
               : f
           )
         )
       } else if (draftGeometry) {
+        const properties = buildFeatureProperties(draftType, draftDrawMode, featureForm.name.trim())
         const res = await api.post<{ data?: MapFeature; id?: number }>("/api/map/features", {
           name: featureForm.name.trim(),
           feature_type: draftType,
@@ -805,6 +863,7 @@ export function DashboardClient() {
           color: featureForm.color,
           description: featureForm.description,
           geometry: draftGeometry,
+          properties,
         })
         const created = res?.data
         setFeatures((prev) => [
@@ -817,6 +876,7 @@ export function DashboardClient() {
             color: featureForm.color,
             description: featureForm.description,
             geometry: draftGeometry,
+            properties,
           },
         ])
       }
@@ -916,6 +976,7 @@ export function DashboardClient() {
             onCustomerMoveRequest={handleCustomerMoveRequest}
             onFeatureMoveRequest={handleFeatureMoveRequest}
             onMoveCancel={cancelMove}
+            onCableToggle={handleCableToggle}
           />
 
           {/* Toolbar kiri atas — fitur gambar & pindah posisi titik */}
@@ -995,6 +1056,27 @@ export function DashboardClient() {
                     onClick={() => { setClickToAddCustomer(false); toggleLineOrPolygon("polygon") }}
                   >
                     <Pentagon className="size-4" /> Area
+                  </Button>
+                  <span className="mx-0.5 h-5 w-px bg-border" />
+
+                  {/* ODP */}
+                  <Button
+                    type="button" size="sm"
+                    variant={drawMode === "odp" ? "default" : "ghost"}
+                    className="h-8 gap-1.5 px-2.5 border-[#8b5cf6] text-[#8b5cf6] hover:bg-purple-50"
+                    onClick={toggleODP}
+                  >
+                    <Pentagon className="size-4" style={{ color: "#8b5cf6" }} /> ODP
+                  </Button>
+
+                  {/* Kabel */}
+                  <Button
+                    type="button" size="sm"
+                    variant={drawMode === "cable" ? "default" : "ghost"}
+                    className="h-8 gap-1.5 px-2.5 border-[#22c55e] text-[#22c55e] hover:bg-green-50"
+                    onClick={toggleCable}
+                  >
+                    <Route className="size-4" style={{ color: "#22c55e" }} /> Kabel
                   </Button>
                   <span className="mx-0.5 h-5 w-px bg-border" />
                   {FEATURE_ICONS.map((tool) => {
