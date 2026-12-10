@@ -590,18 +590,74 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     }).setView([-6.9, 110.7], 10);
 
     L.control.zoom({ position: "bottomright" }).addTo(map);
-    // Satellite imagery (Esri World Imagery) — tampilan rumah/bangunan kelihatan jelas
-    const baseMapLayer = L.tileLayer(
-      "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+
+    // Google Maps Roadmap — ringan, nama jalan & bangunan jelas
+    const roadmapLayer = L.tileLayer(
+      "https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}",
       {
-        attribution: "&copy; Esri World Imagery",
+        subdomains: ["0", "1", "2", "3"],
+        attribution: "&copy; Google Maps",
         maxZoom: 20,
-        maxNativeZoom: 19,
+        maxNativeZoom: 20,
         updateWhenIdle: true,
         updateWhenZooming: false,
         keepBuffer: 2,
       },
     ).addTo(map);
+
+    // Google Maps Satellite — opsional, bisa switch
+    const satelliteLayer = L.tileLayer(
+      "https://mt{s}.google.com/vt/lyrs=s,h&x={x}&y={y}&z={z}",
+      {
+        subdomains: ["0", "1", "2", "3"],
+        attribution: "&copy; Google Maps",
+        maxZoom: 20,
+        maxNativeZoom: 20,
+        updateWhenIdle: true,
+        updateWhenZooming: false,
+        keepBuffer: 2,
+      },
+    );
+
+    // Layer control switcher (kanan atas)
+    L.control.layers(
+      { "Peta (Default)": roadmapLayer, "Satelit": satelliteLayer },
+      {},
+      { position: "topright", collapsed: true },
+    ).addTo(map);
+
+    // ── Street View control ──────────────────────────────────────────────
+    let streetViewActive = false;
+    const StreetViewControl = L.Control.extend({
+      onAdd(m: L.Map) {
+        const btn = L.DomUtil.create("button", "fm-sv-btn");
+        btn.type = "button";
+        btn.title = "Street View — klik titik di peta";
+        btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M6 20v-2a6 6 0 0 1 12 0v2"/></svg>`;
+        L.DomEvent.on(btn, "click", (e) => {
+          L.DomEvent.stopPropagation(e);
+          streetViewActive = !streetViewActive;
+          btn.classList.toggle("fm-sv-btn--active", streetViewActive);
+          m.getContainer().style.cursor = streetViewActive ? "help" : "";
+          if (drawModeRef.current) return; // skip if drawing
+        });
+        return btn;
+      },
+    });
+    new StreetViewControl({ position: "topright" }).addTo(map);
+
+    const handleStreetViewClick = (e: L.LeafletMouseEvent) => {
+      if (!streetViewActive) return;
+      streetViewActive = false;
+      map.getContainer().style.cursor = "";
+      const svBtn = map.getContainer().querySelector(".fm-sv-btn");
+      svBtn?.classList.remove("fm-sv-btn--active");
+      const { lat, lng } = e.latlng;
+      const url = `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat.toFixed(6)},${lng.toFixed(6)}&heading=0&pitch=0&fov=90`;
+      window.open(url, "_blank", "noopener,noreferrer");
+    };
+    map.on("click", handleStreetViewClick);
+    // ── End Street View control ───────────────────────────────────────────
 
     const syncZoomClass = () => {
       containerRef.current?.classList.toggle("fm-zoom-low", map.getZoom() < 13);
@@ -1237,6 +1293,28 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         .fm-length-label::before,
         .fm-length-live::before { display: none; }
         .fm-zoom-low .fm-length-label { display: none; }
+        /* ── Street View control ── */
+        .fm-sv-btn {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          width: 34px;
+          height: 34px;
+          background: #ffffff;
+          border: 2px solid rgba(0,0,0,0.2);
+          border-radius: 4px;
+          cursor: pointer;
+          color: #374151;
+          box-shadow: 0 1px 5px rgba(0,0,0,0.25);
+          transition: background 0.15s, color 0.15s;
+        }
+        .fm-sv-btn:hover { background: #f3f4f6; }
+        .fm-sv-btn--active {
+          background: #2563eb;
+          color: #ffffff;
+          border-color: #1d4ed8;
+        }
+        .fm-sv-btn--active:hover { background: #1d4ed8; }
       `}</style>
     </div>
   );
