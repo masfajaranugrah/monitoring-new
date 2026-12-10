@@ -253,11 +253,12 @@ func UpdateMapFeature(c *gin.Context) {
 
 	var (
 		currentFeatureType string
+		currentIcon        string
 		currentColor       string
 	)
 	if err := database.Pool.QueryRow(ctx,
-		`SELECT feature_type, color FROM map_features WHERE id = $1`, id,
-	).Scan(&currentFeatureType, &currentColor); err != nil {
+		`SELECT feature_type, icon, color FROM map_features WHERE id = $1`, id,
+	).Scan(&currentFeatureType, &currentIcon, &currentColor); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "fitur tidak ditemukan"})
 		return
 	}
@@ -272,7 +273,10 @@ func UpdateMapFeature(c *gin.Context) {
 		featureType = ft
 	}
 
-	icon := "dot"
+	icon := currentIcon
+	if icon == "" || !allowedFeatureIcons[icon] {
+		icon = "dot"
+	}
 	color := currentColor
 	if in.Icon != nil && *in.Icon != "" && allowedFeatureIcons[*in.Icon] {
 		icon = *in.Icon
@@ -331,6 +335,12 @@ func UpdateMapFeature(c *gin.Context) {
 	row["color"] = color
 	if in.Description != nil {
 		row["description"] = descriptionString(*in.Description)
+	}
+	if newGeometry != nil {
+		var gm interface{}
+		if json.Unmarshal(newGeometry, &gm) == nil {
+			row["geometry"] = gm
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": row})
 }

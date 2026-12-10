@@ -11,6 +11,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Move,
   PencilRuler,
   Pentagon,
   Route,
@@ -35,7 +36,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { api, getToken, wsUrl } from "@/lib/monitoring-api"
+import { api } from "@/lib/monitoring-api"
+import { subscribeCustomerUpdates, subscribeWsConnection } from "@/lib/monitoring-ws"
 import {
   CustomerFormSheet,
   type CustomerRecord,
@@ -49,6 +51,7 @@ import type {
   MapCustomer,
   MapFeature,
   MapViewHandle,
+  MoveTarget,
 } from "@/components/monitoring/map-view"
 
 const MapViewClient = dynamic(
@@ -145,6 +148,19 @@ function drawResultToGeometry(result: DrawResult): {
   return { featureType: "polygon", geometry: { type: "Polygon", coordinates: [ring] } }
 }
 
+// Module-level SWR cache so navigating back to /dashboard renders immediately
+const dashboardCache: {
+  stats: DashboardStats | null
+  customers: MapCustomer[]
+  features: MapFeature[]
+  vpns: VpnItem[]
+} = {
+  stats: null,
+  customers: [],
+  features: [],
+  vpns: [],
+}
+
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 export function DashboardClient() {
@@ -152,17 +168,21 @@ export function DashboardClient() {
   const mapRef = useRef<MapViewHandle | null>(null)
   const audioUpRef   = useRef<HTMLAudioElement | null>(null)
   const audioDownRef = useRef<HTMLAudioElement | null>(null)
-  const prevStatusRef = useRef<Record<number, string>>({})
+  const prevStatusRef = useRef<Record<number, string>>(
+    dashboardCache.customers.length > 0
+      ? Object.fromEntries(dashboardCache.customers.map((c) => [c.id, c.status]))
+      : {},
+  )
   const pendingWsRef = useRef<
     Map<number, { status?: string; latency_ms?: number | null; last_check?: string | null }>
   >(new Map())
   const wsFlushTimerRef = useRef<number | null>(null)
 
   // ── Data state ─────────────────────────────────────────────────────────────
-  const [stats,     setStats]     = useState<DashboardStats | null>(null)
-  const [customers, setCustomers] = useState<MapCustomer[]>([])
-  const [features,  setFeatures]  = useState<MapFeature[]>([])
-  const [vpns,      setVpns]      = useState<VpnItem[]>([])
+  const [stats,     setStats]     = useState<DashboardStats | null>(() => dashboardCache.stats)
+  const [customers, setCustomers] = useState<MapCustomer[]>(() => dashboardCache.customers)
+  const [features,  setFeatures]  = useState<MapFeature[]>(() => dashboardCache.features)
+  const [vpns,      setVpns]      = useState<VpnItem[]>(() => dashboardCache.vpns)
   const [wsConnected, setWsConnected] = useState(false)
 
   // ── UI state ───────────────────────────────────────────────────────────────
@@ -175,6 +195,54 @@ export function DashboardClient() {
   const [drawOpen,    setDrawOpen]    = useState(false)
   const [drawMode,    setDrawMode]    = useState<DrawMode>("")
   const [pointPreset, setPointPreset] = useState({ key: "dot", color: "#3b82f6" })
+
+  // Move (pindah posisi titik pelanggan / fitur peta)
+  const [moveMode, setMoveMode] = useState(false)
+  const [movingTarget, setMovingTarget] = useState<
+    | { kind: "customer"; customer: MapCustomer }
+    | { kind: "feature"; feature: MapFeature }
+    | null
+  >(null)
+  const [moveFeedback, setMoveFeedback] = useState<{
+    type: "saving" | "success" | "error"
+    message: string
+  } | null>(null)
+  const moveFeedbackTimerRef = useRef<number | null>(null)
+
+  const showMoveFeedback = useCallback(
+    (type: "saving" | "success" | "error", message: string) => {
+      if (moveFeedbackTimerRef.current != null) {
+        window.clearTimeout(moveFeedbackTimerRef.current)
+        moveFeedbackTimerRef.current = null
+      }
+      setMoveFeedback({ type, message })
+      if (type !== "saving") {
+        moveFeedbackTimerRef.current = window.setTimeout(
+          () => {
+            setMoveFeedback(null)
+            moveFeedbackTimerRef.current = null
+          },
+          type === "error" ? 5000 : 2800,
+        )
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (moveFeedbackTimerRef.current != null) {
+        window.clearTimeout(moveFeedbackTimerRef.current)
+      }
+    }
+  }, [])
+
+  const activeMoveTarget = useMemo<MoveTarget | null>(() => {
+    if (!movingTarget) return null
+    return movingTarget.kind === "customer"
+      ? { kind: "customer", id: movingTarget.customer.id }
+      : { kind: "feature", id: movingTarget.feature.id }
+  }, [movingTarget])
 
   // Dialog simpan fitur peta
   const [featureDialogOpen, setFeatureDialogOpen] = useState(false)
@@ -194,6 +262,13 @@ export function DashboardClient() {
     [vpns],
   )
 
+  // Konfirmasi sebelum pindah lokasi titik
+  type PendingMove =
+    | { kind: "customer"; target: MapCustomer; latlng: { lat: number; lng: number } }
+    | { kind: "feature";  target: MapFeature;  latlng: { lat: number; lng: number } }
+  const [pendingMove, setPendingMove] = useState<PendingMove | null>(null)
+  const [movingSaving, setMovingSaving] = useState(false)
+
   useEffect(() => {
     const refresh = () => {
       audioUpRef.current   = new Audio(localStorage.getItem("noc.sound.up")   || "/audio/up.wav")
@@ -209,13 +284,25 @@ export function DashboardClient() {
     return () => window.removeEventListener("nexora:sounds-updated", refresh)
   }, [])
 
-  // ── WebSocket (batched 150ms to stay lightweight under high ping volume) ───
+  useEffect(() => {
+    dashboardCache.stats = stats
+  }, [stats])
 
   useEffect(() => {
-    let ws: WebSocket | null = null
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let closed = false
+    dashboardCache.customers = customers
+  }, [customers])
 
+  useEffect(() => {
+    dashboardCache.features = features
+  }, [features])
+
+  useEffect(() => {
+    dashboardCache.vpns = vpns
+  }, [vpns])
+
+  // ── WebSocket (shared singleton, batched 800ms, skips last_check-only diffs) ─
+
+  useEffect(() => {
     const flushWsUpdates = () => {
       wsFlushTimerRef.current = null
       const batch = pendingWsRef.current
@@ -246,88 +333,116 @@ export function DashboardClient() {
           if (!d) return c
           const nextStatus = d.status || c.status
           const nextLat = d.latency_ms !== undefined ? d.latency_ms : c.latency_ms
-          const nextCheck = d.last_check !== undefined ? d.last_check : c.last_check
-          if (nextStatus === c.status && nextLat === c.latency_ms && nextCheck === c.last_check) {
+          if (nextStatus === c.status && nextLat === c.latency_ms) {
             return c
           }
           changed = true
-          return { ...c, status: nextStatus, latency_ms: nextLat, last_check: nextCheck }
+          return {
+            ...c,
+            status: nextStatus,
+            latency_ms: nextLat,
+            last_check: d.last_check !== undefined ? d.last_check : c.last_check,
+          }
         })
         return changed ? next : list
       })
     }
 
-    const connect = () => {
-      if (closed) return
-      const token = getToken()
-      if (!token) return
-      try { ws = new WebSocket(wsUrl(`/api/events?token=${encodeURIComponent(token)}`)) }
-      catch { timer = setTimeout(connect, 3000); return }
-
-      ws.onopen  = () => setWsConnected(true)
-      ws.onclose = () => { setWsConnected(false); if (!closed) timer = setTimeout(connect, 3000) }
-      ws.onerror = () => ws?.close()
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data as string)
-          if (msg?.event === "customer:update" && msg.data?.customer_id) {
-            const d = msg.data
-            pendingWsRef.current.set(d.customer_id, {
-              status: d.status,
-              latency_ms: d.latency_ms,
-              last_check: d.last_check,
-            })
-            if (wsFlushTimerRef.current == null) {
-              wsFlushTimerRef.current = window.setTimeout(flushWsUpdates, 150)
-            }
-          }
-        } catch { /* ignore */ }
-      }
-    }
-
     const pendingWs = pendingWsRef.current
-    connect()
+    const unsubConn = subscribeWsConnection(setWsConnected)
+    const unsubUpdates = subscribeCustomerUpdates((d) => {
+      pendingWsRef.current.set(d.customer_id, {
+        status: d.status,
+        latency_ms: d.latency_ms,
+        last_check: d.last_check,
+      })
+      if (wsFlushTimerRef.current == null) {
+        wsFlushTimerRef.current = window.setTimeout(flushWsUpdates, 800)
+      }
+    })
+
     return () => {
-      closed = true
-      if (timer) clearTimeout(timer)
+      unsubConn()
+      unsubUpdates()
       if (wsFlushTimerRef.current != null) {
         window.clearTimeout(wsFlushTimerRef.current)
         wsFlushTimerRef.current = null
       }
       pendingWs.clear()
-      ws?.close()
     }
   }, [])
 
-  // ── Initial load ───────────────────────────────────────────────────────────
+  // ── Initial load (non-blocking independent requests + SWR cache) ───────────
 
-  const loadData = useCallback(async () => {
-    const [sRes, cRes, fRes, vRes] = await Promise.allSettled([
-      api.get<DashboardStats>("/api/dashboard/stats"),
-      api.get<{ data?: MapCustomer[] } | MapCustomer[]>("/api/map/customers"),
-      api.get<{ data?: MapFeature[] }  | MapFeature[]>("/api/map/features"),
-      api.get<{ data?: VpnItem[] }     | VpnItem[]>("/api/vpn"),
-    ])
-    if (sRes.status === "fulfilled" && sRes.value) setStats(sRes.value)
-    if (cRes.status === "fulfilled") {
-      const raw  = cRes.value
-      const list = Array.isArray(raw) ? raw : raw?.data || []
-      const uniq = Array.from(new Map(list.map((c) => [c.id, c])).values())
-      prevStatusRef.current = Object.fromEntries(uniq.map((c) => [c.id, c.status]))
-      setCustomers(uniq)
-    }
-    if (fRes.status === "fulfilled") {
-      const raw  = fRes.value
-      const list = Array.isArray(raw) ? raw : raw?.data || []
-      setFeatures(Array.from(new Map(list.map((f) => [f.id, f])).values()))
-    }
-    if (vRes.status === "fulfilled") {
-      const raw = vRes.value
-      setVpns(Array.isArray(raw) ? raw : raw?.data || [])
-    }
+  const loadData = useCallback(() => {
+    api
+      .get<DashboardStats>("/api/dashboard/stats")
+      .then((res) => {
+        if (res) setStats(res)
+      })
+      .catch(() => {})
+
+    api
+      .get<{ data?: MapCustomer[] } | MapCustomer[]>("/api/map/customers")
+      .then((raw) => {
+        const list = Array.isArray(raw) ? raw : raw?.data || []
+        const uniq = Array.from(new Map(list.map((c) => [c.id, c])).values())
+        prevStatusRef.current = Object.fromEntries(uniq.map((c) => [c.id, c.status]))
+        setCustomers(uniq)
+      })
+      .catch(() => {})
+
+    api
+      .get<{ data?: MapFeature[] } | MapFeature[]>("/api/map/features")
+      .then((raw) => {
+        const list = Array.isArray(raw) ? raw : raw?.data || []
+        setFeatures(Array.from(new Map(list.map((f) => [f.id, f])).values()))
+      })
+      .catch(() => {})
+
+    api
+      .get<{ data?: VpnItem[] } | VpnItem[]>("/api/vpn")
+      .then((raw) => {
+        setVpns(Array.isArray(raw) ? raw : raw?.data || [])
+      })
+      .catch(() => {})
   }, [])
 
   const refreshCustomersAndStats = useCallback(async (saved?: SavedCustomerMeta) => {
+    if (saved?.customer) {
+      const nextCust = saved.customer
+      prevStatusRef.current[nextCust.id] = nextCust.status
+      setCustomers((prev) => {
+        const idx = prev.findIndex((item) => item.id === nextCust.id)
+        if (idx === -1) return [...prev, nextCust]
+        const copy = prev.slice()
+        copy[idx] = { ...copy[idx], ...nextCust }
+        return copy
+      })
+      if (saved.isNew) {
+        setStats((prev) =>
+          prev
+            ? {
+                ...prev,
+                total_customers: prev.total_customers + 1,
+                offline_count:
+                  nextCust.status === "OFFLINE" ? prev.offline_count + 1 : prev.offline_count,
+                online_count:
+                  nextCust.status === "ONLINE" ? prev.online_count + 1 : prev.online_count,
+              }
+            : prev,
+        )
+        mapRef.current?.flyTo(saved.latitude, saved.longitude, 16)
+      }
+      api
+        .get<DashboardStats>("/api/dashboard/stats")
+        .then((res) => {
+          if (res) setStats(res)
+        })
+        .catch(() => {})
+      return
+    }
+
     const [sRes, cRes] = await Promise.allSettled([
       api.get<DashboardStats>("/api/dashboard/stats"),
       api.get<{ data?: MapCustomer[] } | MapCustomer[]>("/api/map/customers"),
@@ -403,11 +518,15 @@ export function DashboardClient() {
 
   const toggleLineOrPolygon = (mode: "line" | "polygon") => {
     setClickToAddCustomer(false)
+    setMoveMode(false)
+    setMovingTarget(null)
     setDrawMode((m) => (m === mode ? "" : mode))
     setDrawOpen(true)
   }
   const togglePointPreset = (key: string, color: string) => {
     setClickToAddCustomer(false)
+    setMoveMode(false)
+    setMovingTarget(null)
     setPointPreset({ key, color })
     setDrawMode("point")
     setDrawOpen(true)
@@ -457,6 +576,8 @@ export function DashboardClient() {
   const handleCustomerEdit = useCallback(async (c: MapCustomer) => {
     setClickToAddCustomer(false)
     setDrawMode("")
+    setMoveMode(false)
+    setMovingTarget(null)
     setCustomerInitialLatLng(undefined)
     try {
       const full = await api.get<CustomerRecord>(`/api/customers/${c.id}`)
@@ -492,6 +613,164 @@ export function DashboardClient() {
     setCustomerInitialLatLng(pt)
     setCustomerSheetOpen(true)
   }, [clickToAddCustomer])
+
+  // ── Move points (pelanggan & titik fitur peta) ─────────────────────────────
+
+  const cancelMove = useCallback(() => {
+    setMoveMode(false)
+    setMovingTarget(null)
+  }, [])
+
+  const handleCustomerMoveRequest = useCallback((c: MapCustomer) => {
+    setClickToAddCustomer(false)
+    setDrawMode("")
+    setDrawOpen(false)
+    setMoveMode(false)
+    setMovingTarget({ kind: "customer", customer: c })
+  }, [])
+
+  const handleFeatureMoveRequest = useCallback((f: MapFeature) => {
+    setClickToAddCustomer(false)
+    setDrawMode("")
+    setDrawOpen(false)
+    setMoveMode(false)
+    setMovingTarget({ kind: "feature", feature: f })
+  }, [])
+
+  const handleCustomerMove = useCallback(
+    (c: MapCustomer, latlng: { lat: number; lng: number }) => {
+      const lat = Number(latlng.lat.toFixed(6))
+      const lng = Number(latlng.lng.toFixed(6))
+      setPendingMove({ kind: "customer", target: c, latlng: { lat, lng } })
+    },
+    [],
+  )
+
+  const handleFeatureMove = useCallback(
+    (f: MapFeature, latlng: { lat: number; lng: number }) => {
+      const lat = Number(latlng.lat.toFixed(6))
+      const lng = Number(latlng.lng.toFixed(6))
+      setPendingMove({ kind: "feature", target: f, latlng: { lat, lng } })
+    },
+    [],
+  )
+
+  const cancelPendingMove = useCallback(() => {
+    if (movingSaving) return
+    if (pendingMove) {
+      mapRef.current?.revertMarkerPosition({
+        kind: pendingMove.kind,
+        id: pendingMove.target.id,
+      })
+    }
+    setPendingMove(null)
+  }, [movingSaving, pendingMove])
+
+  const confirmPendingMove = useCallback(async () => {
+    if (!pendingMove || movingSaving) return
+    const move = pendingMove
+    const { lat, lng } = move.latlng
+    setMovingSaving(true)
+
+    if (move.kind === "customer") {
+      const c = move.target
+      const prevLat = c.latitude
+      const prevLng = c.longitude
+
+      setCustomers((prev) =>
+        prev.map((item) => (item.id === c.id ? { ...item, latitude: lat, longitude: lng } : item)),
+      )
+      setMovingTarget((cur) => (cur?.kind === "customer" && cur.customer.id === c.id ? null : cur))
+      showMoveFeedback("saving", `Menyimpan posisi ${c.customer_name}...`)
+
+      try {
+        const full = await api.get<CustomerRecord>(`/api/customers/${c.id}`)
+        await api.put(`/api/customers/${c.id}`, {
+          customer_code: full.customer_code || "",
+          customer_name: full.customer_name,
+          ip_address: full.ip_address,
+          latitude: lat,
+          longitude: lng,
+          vpn_id: full.vpn_id ?? null,
+          icon: full.icon || "customer",
+          description: full.description || "",
+          monitoring_enabled: full.monitoring_enabled ?? true,
+          ping_interval: Math.max(5, Number(full.ping_interval) || 10),
+          timeout_ms: Math.max(500, Number(full.timeout_ms) || 2000),
+          retry_count: Math.max(1, Number(full.retry_count) || 2),
+          modem_web_user: full.modem_web_user || "",
+          modem_web_port: full.modem_web_port || 80,
+          modem_web_https: Boolean(full.modem_web_https),
+          modem_telnet_user: full.modem_telnet_user || "",
+          modem_telnet_port: full.modem_telnet_port || 23,
+        })
+        setPendingMove(null)
+        showMoveFeedback(
+          "success",
+          `Posisi ${c.customer_name} diperbarui (${lat.toFixed(5)}, ${lng.toFixed(5)})`,
+        )
+      } catch (err) {
+        setCustomers((prev) =>
+          prev.map((item) =>
+            item.id === c.id ? { ...item, latitude: prevLat, longitude: prevLng } : item,
+          ),
+        )
+        mapRef.current?.revertMarkerPosition({ kind: "customer", id: c.id })
+        setPendingMove(null)
+        showMoveFeedback(
+          "error",
+          err instanceof Error ? err.message : "Gagal memindahkan posisi pelanggan",
+        )
+      } finally {
+        setMovingSaving(false)
+      }
+      return
+    }
+
+    const f = move.target
+    const prevGeometry = f.geometry
+    const nextGeometry: GeoJSONGeometry =
+      f.geometry?.type === "MultiPoint" && Array.isArray(f.geometry.coordinates)
+        ? {
+            type: "MultiPoint",
+            coordinates: [[lng, lat], ...f.geometry.coordinates.slice(1)],
+          }
+        : {
+            type: "Point",
+            coordinates: [lng, lat],
+          }
+
+    setFeatures((prev) =>
+      prev.map((item) => (item.id === f.id ? { ...item, geometry: nextGeometry } : item)),
+    )
+    setMovingTarget((cur) => (cur?.kind === "feature" && cur.feature.id === f.id ? null : cur))
+    showMoveFeedback("saving", `Menyimpan posisi ${f.name || "titik"}...`)
+
+    try {
+      await api.patch(`/api/map/features/${f.id}`, {
+        geometry: nextGeometry,
+        icon: f.icon || "dot",
+        color: f.color || "#3b82f6",
+      })
+      setPendingMove(null)
+      showMoveFeedback(
+        "success",
+        `Posisi ${f.name || "titik"} diperbarui (${lat.toFixed(5)}, ${lng.toFixed(5)})`,
+      )
+    } catch (err) {
+      setFeatures((prev) =>
+        prev.map((item) => (item.id === f.id ? { ...item, geometry: prevGeometry } : item)),
+      )
+      mapRef.current?.revertMarkerPosition({ kind: "feature", id: f.id })
+      setPendingMove(null)
+      showMoveFeedback(
+        "error",
+        err instanceof Error ? err.message : "Gagal memindahkan posisi titik",
+      )
+    } finally {
+      setMovingSaving(false)
+    }
+  }, [pendingMove, movingSaving, showMoveFeedback])
   // ── Feature dialog reset & save ────────────────────────────────────────────
 
   const resetFeatureDialog = () => {
@@ -622,6 +901,8 @@ export function DashboardClient() {
             customers={filtered}
             features={features}
             drawMode={drawMode}
+            moveMode={moveMode}
+            movingTarget={activeMoveTarget}
             clickToAdd={clickToAddCustomer}
             onOpenDetail={(c) => router.push(`/customers/${c.id}`)}
             onMapClick={handleMapClickForCustomer}
@@ -630,19 +911,50 @@ export function DashboardClient() {
             onFeatureEdit={handleFeatureEdit}
             onFeatureDelete={handleFeatureDelete}
             onCustomerEdit={handleCustomerEdit}
+            onCustomerMove={handleCustomerMove}
+            onFeatureMove={handleFeatureMove}
+            onCustomerMoveRequest={handleCustomerMoveRequest}
+            onFeatureMoveRequest={handleFeatureMoveRequest}
+            onMoveCancel={cancelMove}
           />
 
-          {/* Toolbar kiri atas — hanya fitur gambar peta */}
+          {/* Toolbar kiri atas — fitur gambar & pindah posisi titik */}
           <div className="absolute left-3 top-3 z-[500] flex max-w-[calc(100%-5.5rem)] flex-col gap-2">
             <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-background/95 p-1.5 shadow-md backdrop-blur">
               <Button
                 type="button" size="sm"
                 variant={drawOpen ? "default" : "outline"}
                 className="h-8 gap-1.5 px-2.5"
-                onClick={() => setDrawOpen((v) => !v)}
+                onClick={() => {
+                  setDrawOpen((v) => !v)
+                  if (!drawOpen) {
+                    setMoveMode(false)
+                    setMovingTarget(null)
+                  }
+                }}
               >
                 <PencilRuler className="size-4" />
                 Gambar
+              </Button>
+
+              <Button
+                type="button" size="sm"
+                variant={moveMode || movingTarget ? "default" : "outline"}
+                className="h-8 gap-1.5 px-2.5"
+                onClick={() => {
+                  if (moveMode || movingTarget) {
+                    cancelMove()
+                  } else {
+                    setMoveMode(true)
+                    setDrawMode("")
+                    setDraftGeometry(null)
+                    setClickToAddCustomer(false)
+                    setDrawOpen(false)
+                  }
+                }}
+              >
+                <Move className="size-4" />
+                {moveMode || movingTarget ? "Selesai Pindah" : "Pindah Titik"}
               </Button>
 
               {drawOpen && (
@@ -656,6 +968,8 @@ export function DashboardClient() {
                     className="h-8 gap-1.5 px-2.5"
                     onClick={() => {
                       setClickToAddCustomer((v) => !v)
+                      setMoveMode(false)
+                      setMovingTarget(null)
                       if (drawMode) {
                         setDrawMode("")
                         setDraftGeometry(null)
@@ -732,14 +1046,50 @@ export function DashboardClient() {
             {expanded ? "Perkecil" : "Perbesar"}
           </Button>
 
+          {/* Feedback status pindah titik */}
+          {moveFeedback && (
+            <div
+              className={`pointer-events-none absolute left-1/2 top-16 z-[560] flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium shadow-md backdrop-blur ${
+                moveFeedback.type === "error"
+                  ? "border-destructive/40 bg-destructive/95 text-destructive-foreground"
+                  : moveFeedback.type === "success"
+                    ? "border-emerald-500/40 bg-emerald-600/95 text-white"
+                    : "border-border bg-background/95 text-foreground"
+              }`}
+            >
+              {moveFeedback.type === "saving" && <Loader2 className="size-3.5 animate-spin" />}
+              {moveFeedback.type === "success" && <CheckCircle2 className="size-3.5" />}
+              <span>{moveFeedback.message}</span>
+            </div>
+          )}
+
           {/* Hint bar */}
-          {(drawMode || clickToAddCustomer) && (
-            <div className="pointer-events-none absolute bottom-4 left-1/2 z-[550] -translate-x-1/2 rounded-full border border-border bg-background/95 px-3 py-1.5 text-[11px] font-medium shadow-md backdrop-blur">
-              {clickToAddCustomer
-                ? "Klik di peta untuk menentukan lokasi pelanggan baru"
-                : drawMode === "point"
-                  ? "Klik di peta untuk menempatkan titik"
-                  : "Klik titik di peta, lalu klik Selesai untuk menyimpan"}
+          {(drawMode || clickToAddCustomer || moveMode || movingTarget) && (
+            <div className="absolute bottom-4 left-1/2 z-[550] flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-background/95 px-3 py-1.5 text-[11px] font-medium shadow-md backdrop-blur">
+              <span className="pointer-events-none">
+                {movingTarget
+                  ? `Seret titik "${
+                      movingTarget.kind === "customer"
+                        ? movingTarget.customer.customer_name
+                        : movingTarget.feature.name || "Titik"
+                    }" atau klik posisi baru di peta`
+                  : moveMode
+                    ? "Mode pindah titik aktif — seret titik pelanggan atau fitur peta ke posisi baru"
+                    : clickToAddCustomer
+                      ? "Klik di peta untuk menentukan lokasi pelanggan baru"
+                      : drawMode === "point"
+                        ? "Klik di peta untuk menempatkan titik"
+                        : "Klik titik di peta, lalu klik Selesai untuk menyimpan"}
+              </span>
+              {(moveMode || movingTarget) && (
+                <button
+                  type="button"
+                  onClick={cancelMove}
+                  className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-semibold text-foreground hover:bg-muted/80"
+                >
+                  {movingTarget ? "Batal" : "Selesai"}
+                </button>
+              )}
             </div>
           )}
 
@@ -811,6 +1161,97 @@ export function DashboardClient() {
             <Button type="button" onClick={handleSaveFeature} disabled={saving || !featureForm.name.trim()}>
               {saving && <Loader2 className="mr-2 size-4 animate-spin" />}
               Simpan
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog konfirmasi pindah posisi titik */}
+      <Dialog
+        open={Boolean(pendingMove)}
+        onOpenChange={(open) => {
+          if (!open) cancelPendingMove()
+        }}
+      >
+        <DialogContent className="z-[1200] sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Konfirmasi Pindah Posisi</DialogTitle>
+            <DialogDescription>
+              Apakah Anda yakin ingin memindahkan posisi{" "}
+              <span className="font-semibold text-foreground">
+                {pendingMove?.kind === "customer"
+                  ? pendingMove.target.customer_name
+                  : pendingMove?.target.name || "titik ini"}
+              </span>
+              ?
+            </DialogDescription>
+          </DialogHeader>
+          {pendingMove && (() => {
+            let oldLat: number | null = null
+            let oldLng: number | null = null
+            if (pendingMove.kind === "customer") {
+              const lat = Number(pendingMove.target.latitude)
+              const lng = Number(pendingMove.target.longitude)
+              if (Number.isFinite(lat) && Number.isFinite(lng)) {
+                oldLat = lat
+                oldLng = lng
+              }
+            } else {
+              const coords = Array.isArray(pendingMove.target.geometry?.coordinates)
+                ? pendingMove.target.geometry.coordinates
+                : []
+              const pair =
+                pendingMove.target.geometry?.type === "MultiPoint" ? coords[0] : coords
+              if (Array.isArray(pair) && pair.length >= 2) {
+                const lng = Number(pair[0])
+                const lat = Number(pair[1])
+                if (Number.isFinite(lat) && Number.isFinite(lng)) {
+                  oldLat = lat
+                  oldLng = lng
+                }
+              }
+            }
+            return (
+              <div className="grid gap-2 rounded-lg border border-border bg-muted/40 p-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Tipe</span>
+                  <span className="font-medium">
+                    {pendingMove.kind === "customer" ? "Pelanggan" : "Fitur Peta"}
+                  </span>
+                </div>
+                {oldLat != null && oldLng != null && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Posisi Lama</span>
+                    <span className="font-mono">
+                      {oldLat.toFixed(6)}, {oldLng.toFixed(6)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">Posisi Baru</span>
+                  <span className="font-mono font-semibold text-foreground">
+                    {pendingMove.latlng.lat.toFixed(6)}, {pendingMove.latlng.lng.toFixed(6)}
+                  </span>
+                </div>
+              </div>
+            )
+          })()}
+          <DialogFooter className="pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={cancelPendingMove}
+              disabled={movingSaving}
+            >
+              Tidak, Batal
+            </Button>
+            <Button
+              type="button"
+              onClick={() => void confirmPendingMove()}
+              disabled={movingSaving}
+            >
+              {movingSaving && <Loader2 className="mr-2 size-4 animate-spin" />}
+              Ya, Pindahkan
             </Button>
           </DialogFooter>
         </DialogContent>

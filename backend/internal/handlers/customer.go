@@ -345,7 +345,11 @@ func CreateCustomer(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusCreated, gin.H{"id": id, "message": "Customer created successfully"})
+	c.JSON(http.StatusCreated, gin.H{
+		"id":            id,
+		"customer_code": input.CustomerCode,
+		"message":       "Customer created successfully",
+	})
 
 	// Let the monitor know immediately so the new customer is pinged right away.
 	nudgeMonitor()

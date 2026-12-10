@@ -65,18 +65,25 @@ export type DrawProgress = {
   lengthMeters: number;
 };
 
+export type MoveTarget =
+  | { kind: "customer"; id: number }
+  | { kind: "feature"; id: number };
+
 export type MapViewHandle = {
   focusCustomer: (c: MapCustomer) => void;
   flyTo: (lat: number, lng: number, zoom?: number) => void;
   getView: () => { lat: number; lng: number; zoom: number } | null;
   invalidateSize: () => void;
   finishDraw: () => void;
+  revertMarkerPosition: (target: MoveTarget) => void;
 };
 
 type Props = {
   customers: MapCustomer[];
   features?: MapFeature[];
   drawMode?: DrawMode;
+  moveMode?: boolean;
+  movingTarget?: MoveTarget | null;
   onOpenDetail?: (c: MapCustomer) => void;
   onMapClick?: (pt: { lat: number; lng: number }) => void;
   onDrawComplete?: (result: DrawResult) => void;
@@ -85,6 +92,11 @@ type Props = {
   onFeatureEdit?: (feature: MapFeature) => void;
   onFeatureDelete?: (feature: MapFeature) => void;
   onCustomerEdit?: (customer: MapCustomer) => void;
+  onCustomerMove?: (customer: MapCustomer, latlng: { lat: number; lng: number }) => void;
+  onFeatureMove?: (feature: MapFeature, latlng: { lat: number; lng: number }) => void;
+  onCustomerMoveRequest?: (customer: MapCustomer) => void;
+  onFeatureMoveRequest?: (feature: MapFeature) => void;
+  onMoveCancel?: () => void;
   clickToAdd?: boolean;
 };
 
@@ -103,6 +115,28 @@ const FEATURE_TYPE_LABEL: Record<string, string> = {
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function isPointFeature(f: MapFeature) {
+  return (
+    f.feature_type === "point" ||
+    f.geometry?.type === "Point" ||
+    f.geometry?.type === "MultiPoint"
+  );
+}
+
+function syncMarkerMoveState(marker: L.Marker, draggable: boolean, highlighted: boolean) {
+  marker.options.draggable = draggable;
+  if (draggable) {
+    marker.dragging?.enable();
+  } else {
+    marker.dragging?.disable();
+  }
+  const el = marker.getElement();
+  if (el) {
+    el.classList.toggle("fm-icon-wrap--draggable", draggable);
+    el.classList.toggle("fm-icon-wrap--moving", highlighted);
+  }
+}
 
 function escapeHtml(s: string) {
   return s.replace(
@@ -169,9 +203,10 @@ function customerPopupHtml(c: MapCustomer) {
       <span>Status: <b style="color:${color}">${escapeHtml(c.status || "-")}</b></span>
       <span>Latency: ${latency}</span>
     </div>
-    <div style="display:flex;gap:6px">
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
       <button type="button" data-detail="${c.id}" style="font-size:11px;font-weight:600;padding:4px 10px;border:1px solid #0f172a;border-radius:6px;background:#0f172a;color:#fff;cursor:pointer">Detail</button>
       <button type="button" data-customer-edit="${c.id}" style="font-size:11px;padding:4px 10px;border:1px solid #bfdbfe;border-radius:6px;background:#eff6ff;color:#1d4ed8;cursor:pointer">Edit</button>
+      <button type="button" data-customer-move="${c.id}" style="font-size:11px;padding:4px 10px;border:1px solid #fde68a;border-radius:6px;background:#fffbeb;color:#b45309;cursor:pointer">Pindah</button>
     </div>
   </div>`;
 }
@@ -201,6 +236,9 @@ function featurePopupHtml(f: MapFeature) {
   const desc = f.description
     ? `<div style="font-size:11px;color:#64748b;margin-bottom:8px">${escapeHtml(f.description)}</div>`
     : "";
+  const moveBtn = isPointFeature(f)
+    ? `<button type="button" data-feature-move="${f.id}" style="font-size:11px;padding:4px 8px;border:1px solid #fde68a;border-radius:6px;background:#fffbeb;color:#b45309;cursor:pointer">Pindah</button>`
+    : "";
   return `<div style="font-family:Inter,system-ui,sans-serif;min-width:180px">
     <div style="display:flex;align-items:center;gap:7px;margin-bottom:2px">
       <span style="display:inline-block;width:10px;height:10px;border-radius:999px;background:${color}"></span>
@@ -208,8 +246,9 @@ function featurePopupHtml(f: MapFeature) {
     </div>
     <div style="font-size:11px;color:#64748b;margin-bottom:${length != null || ip ? "4" : "8"}px">${label}</div>
     ${ipRow}${lengthRow}${desc}
-    <div style="display:flex;gap:6px">
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
       <button type="button" data-feature-edit="${f.id}" style="font-size:11px;padding:4px 8px;border:1px solid #e5e7eb;border-radius:6px;background:#fff;cursor:pointer">Edit</button>
+      ${moveBtn}
       <button type="button" data-feature-delete="${f.id}" style="font-size:11px;padding:4px 8px;border:1px solid #fecaca;border-radius:6px;background:#fff;color:#dc2626;cursor:pointer">Hapus</button>
     </div>
   </div>`;
@@ -222,6 +261,8 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     customers,
     features,
     drawMode = "",
+    moveMode = false,
+    movingTarget = null,
     onOpenDetail,
     onMapClick,
     onDrawComplete,
@@ -230,6 +271,11 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     onFeatureEdit,
     onFeatureDelete,
     onCustomerEdit,
+    onCustomerMove,
+    onFeatureMove,
+    onCustomerMoveRequest,
+    onFeatureMoveRequest,
+    onMoveCancel,
     clickToAdd,
   },
   ref,
@@ -257,13 +303,18 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   >(new Map());
   // Map from customer id → Marker for diff-updates
   const markerMapRef = useRef<Map<number, L.Marker>>(new Map());
+  // Map from feature id → Marker (for point features)
+  const featureMarkerMapRef = useRef<Map<number, L.Marker>>(new Map());
   // Track last zoom/bounds to avoid re-rendering clusters when nothing changed
   const lastClusterKeyRef = useRef<string>("");
 
-  // Drawing state
+  // Drawing & moving state
   const drawVertsRef = useRef<L.LatLng[]>([]);
   const drawModeRef = useRef<DrawMode>(drawMode);
   const clickToAddRef = useRef<boolean>(Boolean(clickToAdd));
+  const moveModeRef = useRef<boolean>(Boolean(moveMode));
+  const movingTargetRef = useRef<MoveTarget | null>(movingTarget ?? null);
+  const draggingCustomerIdRef = useRef<number | null>(null);
   const suppressClicksUntilRef = useRef(0);
   const fittedRef = useRef(false);
 
@@ -276,6 +327,11 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   const onFeatureEditRef = useRef(onFeatureEdit);
   const onFeatureDeleteRef = useRef(onFeatureDelete);
   const onCustomerEditRef = useRef(onCustomerEdit);
+  const onCustomerMoveRef = useRef(onCustomerMove);
+  const onFeatureMoveRef = useRef(onFeatureMove);
+  const onCustomerMoveRequestRef = useRef(onCustomerMoveRequest);
+  const onFeatureMoveRequestRef = useRef(onFeatureMoveRequest);
+  const onMoveCancelRef = useRef(onMoveCancel);
 
   // Keep refs in sync without re-creating effects
   onMapClickRef.current = onMapClick;
@@ -286,7 +342,14 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
   onFeatureEditRef.current = onFeatureEdit;
   onFeatureDeleteRef.current = onFeatureDelete;
   onCustomerEditRef.current = onCustomerEdit;
+  onCustomerMoveRef.current = onCustomerMove;
+  onFeatureMoveRef.current = onFeatureMove;
+  onCustomerMoveRequestRef.current = onCustomerMoveRequest;
+  onFeatureMoveRequestRef.current = onFeatureMoveRequest;
+  onMoveCancelRef.current = onMoveCancel;
   clickToAddRef.current = Boolean(clickToAdd);
+  moveModeRef.current = Boolean(moveMode);
+  movingTargetRef.current = movingTarget ?? null;
 
   // ── Draw helpers ──────────────────────────────────────────────────────────
 
@@ -437,8 +500,23 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         const c = customerByIdRef.current.get(id);
         if (!c) continue;
 
+        const isTarget =
+          movingTargetRef.current?.kind === "customer" && movingTargetRef.current.id === id;
+        const draggable = moveModeRef.current || isTarget;
         const m = L.marker([Number(c.latitude), Number(c.longitude)], {
           icon: customerMarkerIcon(c),
+          draggable,
+        });
+        m.on("dragstart", () => {
+          draggingCustomerIdRef.current = id;
+          m.closePopup();
+        });
+        m.on("dragend", () => {
+          draggingCustomerIdRef.current = null;
+          suppressClicksUntilRef.current = Date.now() + 250;
+          const pos = m.getLatLng();
+          const latest = customerByIdRef.current.get(id) ?? c;
+          onCustomerMoveRef.current?.(latest, { lat: pos.lat, lng: pos.lng });
         });
         // Lazy popup HTML: generated only when opened, never for closed markers
         m.bindPopup(
@@ -446,6 +524,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
           { maxWidth: 260 },
         );
         m.addTo(layer);
+        syncMarkerMoveState(m, draggable, isTarget);
         markerMapRef.current.set(id, m);
       }
     }
@@ -459,6 +538,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
     const map = L.map(containerRef.current, {
       zoomControl: false,
+      preferCanvas: true,
     }).setView([-6.9, 110.7], 10);
 
     L.control.zoom({ position: "bottomright" }).addTo(map);
@@ -467,7 +547,16 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       maxZoom: 20,
       // Limit concurrent tile requests to avoid saturating the browser
       maxNativeZoom: 19,
+      updateWhenIdle: true,
+      updateWhenZooming: false,
+      keepBuffer: 2,
     }).addTo(map);
+
+    const syncZoomClass = () => {
+      containerRef.current?.classList.toggle("fm-zoom-low", map.getZoom() < 13);
+    };
+    syncZoomClass();
+    map.on("zoomend", syncZoomClass);
 
     // Layer order: features → cluster bubbles → individual pins → draw preview
     featureLayerRef.current = L.layerGroup().addTo(map);
@@ -493,6 +582,22 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
           lengthMeters: mode === "line" ? pathLengthMeters(points) : 0,
         });
         return;
+      }
+      if (movingTargetRef.current) {
+        const target = movingTargetRef.current;
+        if (target.kind === "customer") {
+          const c = customerByIdRef.current.get(target.id);
+          if (c) {
+            onCustomerMoveRef.current?.(c, { lat: e.latlng.lat, lng: e.latlng.lng });
+            return;
+          }
+        } else {
+          const f = featureByIdRef.current.get(target.id);
+          if (f) {
+            onFeatureMoveRef.current?.(f, { lat: e.latlng.lat, lng: e.latlng.lng });
+            return;
+          }
+        }
       }
       onMapClickRef.current?.({ lat: e.latlng.lat, lng: e.latlng.lng });
     };
@@ -520,8 +625,12 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && drawModeRef.current) {
-        onDrawCancelRef.current?.();
+      if (e.key === "Escape") {
+        if (drawModeRef.current) {
+          onDrawCancelRef.current?.();
+        } else if (moveModeRef.current || movingTargetRef.current) {
+          onMoveCancelRef.current?.();
+        }
       }
     };
 
@@ -530,7 +639,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     map.on("contextmenu", handleContextMenu);
     map.on("mousemove", handleMouseMove);
     map.on("popupopen", (ev) => {
-      if (drawModeRef.current || clickToAddRef.current) {
+      if (drawModeRef.current || clickToAddRef.current || movingTargetRef.current) {
         map.closePopup(ev.popup);
       }
     });
@@ -555,11 +664,27 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         if (c) onCustomerEditRef.current?.(c);
         return;
       }
+      const moveCustBtn = target.closest("[data-customer-move]") as HTMLElement | null;
+      if (moveCustBtn) {
+        const id = Number(moveCustBtn.getAttribute("data-customer-move"));
+        const c = customerByIdRef.current.get(id);
+        map.closePopup();
+        if (c) onCustomerMoveRequestRef.current?.(c);
+        return;
+      }
       const editFeatBtn = target.closest("[data-feature-edit]") as HTMLElement | null;
       if (editFeatBtn) {
         const id = Number(editFeatBtn.getAttribute("data-feature-edit"));
         const f = featureByIdRef.current.get(id);
         if (f) onFeatureEditRef.current?.(f);
+        return;
+      }
+      const moveFeatBtn = target.closest("[data-feature-move]") as HTMLElement | null;
+      if (moveFeatBtn) {
+        const id = Number(moveFeatBtn.getAttribute("data-feature-move"));
+        const f = featureByIdRef.current.get(id);
+        map.closePopup();
+        if (f) onFeatureMoveRequestRef.current?.(f);
         return;
       }
       const delFeatBtn = target.closest("[data-feature-delete]") as HTMLElement | null;
@@ -585,6 +710,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     window.addEventListener("resize", invalidate);
 
     const markerMap = markerMapRef.current;
+    const featureMarkerMap = featureMarkerMapRef.current;
     const customerById = customerByIdRef.current;
     const featureById = featureByIdRef.current;
     const prevCustomerState = prevCustomerStateRef.current;
@@ -604,6 +730,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
       drawPreviewRef.current = null;
       scRef.current = null;
       markerMap.clear();
+      featureMarkerMap.clear();
       customerById.clear();
       featureById.clear();
       prevCustomerState.clear();
@@ -652,11 +779,13 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
 
       const existing = markerMapRef.current.get(c.id);
       if (existing) {
-        if (!prev || prev.lat !== lat || prev.lng !== lng) {
+        if (draggingCustomerIdRef.current !== c.id && (!prev || prev.lat !== lat || prev.lng !== lng)) {
           existing.setLatLng([lat, lng]);
         }
+        let iconRebuilt = false;
         if (!prev || prev.icon !== icon) {
           existing.setIcon(customerMarkerIcon(c));
+          iconRebuilt = true;
         } else if (prev.status !== c.status) {
           const newColor = STATUS_COLOR[c.status] ?? "#64748b";
           const box = existing.getElement()?.querySelector(".fm-icon") as HTMLElement | null;
@@ -666,7 +795,13 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
             if (dot) dot.style.background = newColor;
           } else {
             existing.setIcon(customerMarkerIcon(c));
+            iconRebuilt = true;
           }
+        }
+        if (iconRebuilt) {
+          const isTarget =
+            movingTargetRef.current?.kind === "customer" && movingTargetRef.current.id === c.id;
+          syncMarkerMoveState(existing, moveModeRef.current || isTarget, isTarget);
         }
         if (existing.isPopupOpen() && (!prev || prev.popupSig !== popupSig)) {
           existing.setPopupContent(customerPopupHtml(c));
@@ -754,27 +889,40 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     const layer = featureLayerRef.current;
     if (!layer) return;
     layer.clearLayers();
+    featureMarkerMapRef.current.clear();
     const nextFeatureMap = new Map<number, MapFeature>();
 
     for (const f of features || []) {
       nextFeatureMap.set(f.id, f);
       if (!f.geometry?.type) continue;
 
-      const isPoint =
-        f.feature_type === "point" ||
-        f.geometry.type === "Point" ||
-        f.geometry.type === "MultiPoint";
-
-      if (isPoint) {
+      if (isPointFeature(f)) {
         const coords = Array.isArray(f.geometry.coordinates) ? (f.geometry.coordinates as unknown[]) : [];
         const pair = (f.geometry.type === "MultiPoint" ? coords[0] : coords) as unknown;
         if (!Array.isArray(pair) || pair.length < 2) continue;
         const lng = Number(pair[0]);
         const lat = Number(pair[1]);
         if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-        const marker = L.marker([lat, lng], { icon: featureDivIcon(f) });
+        const isTarget =
+          movingTargetRef.current?.kind === "feature" && movingTargetRef.current.id === f.id;
+        const draggable = moveModeRef.current || isTarget;
+        const marker = L.marker([lat, lng], {
+          icon: featureDivIcon(f),
+          draggable,
+        });
+        marker.on("dragstart", () => {
+          marker.closePopup();
+        });
+        marker.on("dragend", () => {
+          suppressClicksUntilRef.current = Date.now() + 250;
+          const pos = marker.getLatLng();
+          const latest = featureByIdRef.current.get(f.id) ?? f;
+          onFeatureMoveRef.current?.(latest, { lat: pos.lat, lng: pos.lng });
+        });
         marker.bindPopup(() => featurePopupHtml(featureByIdRef.current.get(f.id) ?? f));
         marker.addTo(layer);
+        syncMarkerMoveState(marker, draggable, isTarget);
+        featureMarkerMapRef.current.set(f.id, marker);
         continue;
       }
 
@@ -807,7 +955,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     featureByIdRef.current = nextFeatureMap;
   }, [features]);
 
-  // ── Draw mode switch ──────────────────────────────────────────────────────
+  // ── Draw & move mode switch ───────────────────────────────────────────────
 
   useEffect(() => {
     const map = mapRef.current;
@@ -824,8 +972,25 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     }
 
     const container = containerRef.current;
-    if (container) container.style.cursor = drawMode || clickToAdd ? "crosshair" : "";
-  }, [drawMode, clickToAdd, removeDrawPreview]);
+    if (container) {
+      container.style.cursor = drawMode || clickToAdd || movingTarget ? "crosshair" : "";
+      container.classList.toggle("fm-move-mode", Boolean(moveMode));
+    }
+  }, [drawMode, clickToAdd, moveMode, movingTarget, removeDrawPreview]);
+
+  useEffect(() => {
+    moveModeRef.current = Boolean(moveMode);
+    movingTargetRef.current = movingTarget ?? null;
+
+    for (const [id, marker] of markerMapRef.current) {
+      const isTarget = movingTarget?.kind === "customer" && movingTarget.id === id;
+      syncMarkerMoveState(marker, Boolean(moveMode) || isTarget, isTarget);
+    }
+    for (const [id, marker] of featureMarkerMapRef.current) {
+      const isTarget = movingTarget?.kind === "feature" && movingTarget.id === id;
+      syncMarkerMoveState(marker, Boolean(moveMode) || isTarget, isTarget);
+    }
+  }, [moveMode, movingTarget]);
 
   // ── Imperative handle ─────────────────────────────────────────────────────
 
@@ -852,6 +1017,35 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
     finishDraw() {
       finishDraw();
     },
+    revertMarkerPosition(target) {
+      if (target.kind === "customer") {
+        const marker = markerMapRef.current.get(target.id);
+        const c = customerByIdRef.current.get(target.id);
+        if (marker && c) {
+          const lat = Number(c.latitude);
+          const lng = Number(c.longitude);
+          if (Number.isFinite(lat) && Number.isFinite(lng)) {
+            marker.setLatLng([lat, lng]);
+          }
+        }
+        return;
+      }
+      const marker = featureMarkerMapRef.current.get(target.id);
+      const f = featureByIdRef.current.get(target.id);
+      if (marker && f?.geometry) {
+        const coords = Array.isArray(f.geometry.coordinates)
+          ? (f.geometry.coordinates as unknown[])
+          : [];
+        const pair = (f.geometry.type === "MultiPoint" ? coords[0] : coords) as unknown;
+        if (Array.isArray(pair) && pair.length >= 2) {
+          const lng = Number(pair[0]);
+          const lat = Number(pair[1]);
+          if (Number.isFinite(lat) && Number.isFinite(lng)) {
+            marker.setLatLng([lat, lng]);
+          }
+        }
+      }
+    },
   }));
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -874,6 +1068,19 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
           box-shadow: 0 4px 12px rgba(15, 23, 42, 0.3);
         }
         .fm-icon-wrap { background: transparent; border: 0; }
+        .fm-icon-wrap--draggable .fm-icon {
+          cursor: grab;
+          box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.35), 0 4px 10px rgba(15, 23, 42, 0.25);
+        }
+        .fm-icon-wrap--draggable .fm-icon:active { cursor: grabbing; }
+        .fm-icon-wrap--moving .fm-icon {
+          cursor: grab;
+          animation: fm-move-pulse 1.2s ease-in-out infinite;
+        }
+        @keyframes fm-move-pulse {
+          0%, 100% { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.8), 0 4px 12px rgba(15, 23, 42, 0.3); }
+          50% { box-shadow: 0 0 0 8px rgba(245, 158, 11, 0.25), 0 4px 12px rgba(15, 23, 42, 0.3); }
+        }
         .leaflet-container { font-family: inherit; background: #eef2f7; }
         .fm-icon {
           display: flex;
@@ -917,6 +1124,7 @@ export const MapView = forwardRef<MapViewHandle, Props>(function MapView(
         .fm-length-live { background: rgba(225, 29, 72, 0.92); }
         .fm-length-label::before,
         .fm-length-live::before { display: none; }
+        .fm-zoom-low .fm-length-label { display: none; }
       `}</style>
     </div>
   );

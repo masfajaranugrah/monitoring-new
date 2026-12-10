@@ -24,7 +24,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { api, getToken, wsUrl } from "@/lib/monitoring-api"
+import { api, getToken } from "@/lib/monitoring-api"
+import { subscribeAlerts } from "@/lib/monitoring-ws"
 
 type AlertItem = {
   id: number
@@ -95,46 +96,17 @@ export function HeaderNotifications() {
     const initTimer = window.setTimeout(() => {
       void loadAlerts()
     }, 0)
-    const token = getToken()
-    if (!token) return () => window.clearTimeout(initTimer)
+    if (!getToken()) return () => window.clearTimeout(initTimer)
 
-    let ws: WebSocket | null = null
-    let closed = false
-    let timer: ReturnType<typeof setTimeout> | null = null
+    const unsubscribe = subscribeAlerts((nextAlert) => {
+      setAlerts((prev) =>
+        [nextAlert, ...prev.filter((a) => a.id !== nextAlert.id)].slice(0, 15),
+      )
+    })
 
-    const connect = () => {
-      if (closed) return
-      ws = new WebSocket(wsUrl(`/api/events?token=${encodeURIComponent(token)}`))
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data) as {
-            event?: string
-            data?: AlertItem
-            type?: string
-            alert?: AlertItem
-          }
-          const nextAlert =
-            msg.event === "alert:new" ? msg.data : msg.type === "alert" ? msg.alert : undefined
-          if (nextAlert) {
-            setAlerts((prev) =>
-              [nextAlert, ...prev.filter((a) => a.id !== nextAlert.id)].slice(0, 15),
-            )
-          }
-        } catch {
-          // Ignore malformed WS frames
-        }
-      }
-      ws.onclose = () => {
-        if (!closed) timer = setTimeout(connect, 5000)
-      }
-    }
-
-    connect()
     return () => {
       window.clearTimeout(initTimer)
-      closed = true
-      if (timer) clearTimeout(timer)
-      ws?.close()
+      unsubscribe()
     }
   }, [loadAlerts])
 

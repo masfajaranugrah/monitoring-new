@@ -61,6 +61,18 @@ export type SavedCustomerMeta = {
   isNew: boolean
   latitude: number
   longitude: number
+  customer?: {
+    id: number
+    customer_code?: string
+    customer_name: string
+    ip_address: string
+    status: string
+    latitude: number
+    longitude: number
+    vpn_name?: string
+    icon?: string
+    latency_ms?: number | null
+  }
 }
 
 type FormState = {
@@ -238,18 +250,37 @@ function CustomerFormBody({
     setSaving(true)
     try {
       let savedId = customer?.id
+      let resolvedCode = customerCode
       if (customer) {
         await api.put(`/api/customers/${customer.id}`, payload)
       } else {
-        const res = await api.post<{ id?: number }>("/api/customers", payload)
+        const res = await api.post<{ id?: number; customer_code?: string }>("/api/customers", payload)
         if (res?.id) savedId = res.id
+        if (res?.customer_code) resolvedCode = res.customer_code
       }
+      const selectedVpnName = form.vpn_id
+        ? vpns.find((v) => String(v.id) === form.vpn_id)?.name
+        : undefined
       onClose()
       await onSaved({
         id: savedId,
         isNew: !customer,
         latitude: lat,
         longitude: lng,
+        customer: savedId
+          ? {
+              id: savedId,
+              customer_code: resolvedCode || undefined,
+              customer_name: form.customer_name.trim(),
+              ip_address: form.ip_address.trim(),
+              status: customer?.status || "OFFLINE",
+              latitude: lat,
+              longitude: lng,
+              vpn_name: selectedVpnName,
+              icon: form.icon || "customer",
+              latency_ms: customer?.latency_ms ?? null,
+            }
+          : undefined,
       })
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal menyimpan pelanggan.")
